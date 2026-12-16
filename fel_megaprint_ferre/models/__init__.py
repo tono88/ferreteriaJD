@@ -1,5 +1,2 @@
-# -*- encoding: utf-8 -*-
-
-from . import account
-
-from . import res_company
+from . import res_company, account, pdf, notes, account_journal, credentials_test_result, operations
+from . import checkout

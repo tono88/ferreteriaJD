@@ -1,0 +1,87 @@
+<odoo>
+    <record id="jb_fel_company" model="ir.rule">
+        <field name="name">FEL por empresa</field>
+        <field name="model_id" ref="model_jb_fel_operation"/>
+        <field name="domain_force">[('company_id','in',company_ids)]</field>
+    </record>
+    <record id="jb_fel_list" model="ir.ui.view">
+        <field name="name">jb.fel.operation.list</field>
+        <field name="model">jb.fel.operation</field>
+        <field name="arch" type="xml">
+            <list create="0" edit="0" delete="0" decoration-warning="not move_id">
+                <field name="created"/>
+                <field name="company_id" groups="base.group_multi_company"/>
+                <field name="journal_id"/>
+                <field name="test"/>
+                <field name="kind"/>
+                <field name="reference"/>
+                <field name="source" optional="hide"/>
+                <field name="request_key"/>
+                <field name="status"/>
+                <field name="auth"/>
+                <field name="move_id"/>
+                <button name="action_verify" string="Solo consultar" type="object"
+                        invisible="auth or kind != 'Emisión'"/>
+            </list>
+        </field>
+    </record>
+    <record id="jb_fel_search" model="ir.ui.view">
+        <field name="name">jb.fel.operation.search</field>
+        <field name="model">jb.fel.operation</field>
+        <field name="arch" type="xml">
+            <search>
+                <field name="reference" string="Ticket, UUID o solicitud"
+                    filter_domain="['|','|','|',('reference','ilike',self),('auth','ilike',self),('request_key','ilike',self),('source','ilike',self)]"/>
+                <field name="move_id"/>
+                <field name="journal_id"/>
+                <filter name="pending" string="Por verificar" domain="[('auth','=',False)]"/>
+                <filter name="orphan" string="Autorizadas sin vincular" domain="[('auth','!=',False),('move_id','=',False)]"/>
+                <separator/>
+                <filter name="qa" string="Pruebas" domain="[('test','=',True)]"/>
+                <filter name="live" string="Producción" domain="[('test','=',False)]"/>
+            </search>
+        </field>
+    </record>
+    <record id="jb_fel_action" model="ir.actions.act_window">
+        <field name="name">Seguimiento MegaPrint</field>
+        <field name="res_model">jb.fel.operation</field>
+        <field name="view_mode">list</field>
+    </record>
+    <menuitem id="jb_fel_menu" parent="account.menu_finance" name="Seguimiento MegaPrint"
+              groups="account.group_account_manager" action="jb_fel_action" sequence="95"/>
+    <record id="jb_review_company" model="ir.rule">
+        <field name="name">Coincidencias FEL por empresa</field>
+        <field name="model_id" ref="model_jb_fel_review"/>
+        <field name="domain_force">[('company_id','in',company_ids)]</field>
+    </record>
+    <record id="jb_review_list" model="ir.ui.view">
+        <field name="name">jb.fel.review.list</field>
+        <field name="model">jb.fel.review</field>
+        <field name="arch" type="xml">
+            <list create="0" edit="0" delete="0" decoration-muted="consumed_at">
+                <field name="created"/>
+                <field name="company_id" groups="base.group_multi_company"/>
+                <field name="test"/>
+                <field name="original"/>
+                <field name="journal_id"/>
+                <field name="reference"/>
+                <field name="target_key"/>
+                <field name="amount_key"/>
+                <field name="requested_by"/>
+                <field name="approved_by"/>
+                <field name="approved_at"/>
+                <field name="consumed_at"/>
+                <button name="action_approve" type="object" string="Autorizar otra compra"
+                        invisible="consumed_at"
+                        confirm="¿Verificó dos ventas independientes y sus cobros? Autoriza solo la nueva referencia por cinco minutos. No se emitirá nada hasta que se reintente."/>
+            </list>
+        </field>
+    </record>
+    <record id="jb_review_action" model="ir.actions.act_window">
+        <field name="name">Coincidencias MegaPrint</field>
+        <field name="res_model">jb.fel.review</field>
+        <field name="view_mode">list</field>
+    </record>
+    <menuitem id="jb_review_menu" parent="account.menu_finance" name="Coincidencias MegaPrint"
+              groups="account.group_account_manager" action="jb_review_action" sequence="96"/>
+</odoo>

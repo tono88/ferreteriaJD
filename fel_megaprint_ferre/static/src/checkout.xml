@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<templates xml:space="preserve">
+    <t t-name="fel_megaprint_ferre.ReceiptStatus" t-inherit="point_of_sale.ReceiptScreen" t-inherit-mode="extension">
+        <xpath expr="//div[hasclass('o_payment_successful')]/div[1]" position="before">
+            <div t-if="pos.config.jb_fel_test" class="alert alert-info text-center">PRUEBAS · Sin valor fiscal</div>
+            <div t-if="pos.config.jb_fel_enabled and currentOrder.is_to_invoice() and !currentOrder.raw.account_move" class="alert alert-warning" role="alert">
+                <strong>Factura sin confirmar</strong>
+                <div t-esc="currentOrder.pos_reference || currentOrder.name"/>
+                Revise la sincronización del ticket original. No vuelva a cobrar.
+            </div>
+        </xpath>
+        <xpath expr="//div[hasclass('o_payment_successful')]/div[hasclass('border-success')]" position="attributes">
+            <attribute name="t-if">!pos.config.jb_fel_enabled || !currentOrder.is_to_invoice() || currentOrder.raw.account_move</attribute>
+        </xpath>
+    </t>
+    <t t-name="fel_megaprint_ferre.PrintStatus" t-inherit="point_of_sale.OrderReceipt" t-inherit-mode="extension">
+        <xpath expr="//ReceiptHeader" position="before">
+            <div t-if="props.data.jbTest" class="text-center fw-bold">PRUEBAS · SIN VALOR FISCAL</div>
+            <div t-if="props.data.jbPending" class="text-center fw-bold">FACTURA SIN CONFIRMAR · NO VOLVER A COBRAR</div>
+        </xpath>
+    </t>
+</templates>

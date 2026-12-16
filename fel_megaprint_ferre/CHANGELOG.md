@@ -1,3 +1,7 @@
+# 18.0.2.0.0 - QA
+
+Registro durable por pedido y consulta sin reenvio. Ver README.md para migracion.
+
 # Changelog
 
 ## 18.0.1.2.1

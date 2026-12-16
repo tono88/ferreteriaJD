@@ -1,0 +1,346 @@
+"""One irreversible dispatch per business key. No dependency on an Odoo transaction."""
+import hashlib
+import os
+from contextlib import contextmanager
+from threading import Lock
+import logging
+from time import monotonic
+import re
+import json
+import uuid
+
+from lxml import etree
+import requests
+
+
+class Hold(Exception):
+    """Stop processing. Never interpret an ambiguous answer as permission to issue."""
+
+
+def check_environment(db, test, live_db):
+    if not test and (not db or db.lower().startswith(("qa_jb_", "ferreback")) or live_db != db):
+        raise Hold("Conexión real deshabilitada para esta base.")
+
+
+def identity(company, test, operation, source):
+    seed = json.dumps(["jb.fel.v2", company, bool(test), operation, source])
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, seed)).upper()
+
+
+def parse(data):
+    if isinstance(data, str):
+        data = data.encode()
+    root = etree.fromstring(data, etree.XMLParser(resolve_entities=False, no_network=True))
+    if root.getroottree().docinfo.doctype:
+        raise Hold("XML con DTD.")
+    return root
+
+
+def one(root, name):
+    nodes = root.xpath("descendant-or-self::*[local-name()=$name]", name=name)
+    if len(nodes) > 1:
+        raise Hold("Respuesta ambigua.")
+    return nodes[0] if nodes else None
+
+
+def value(root, name):
+    node = one(root, name)
+    return (node.text or "").strip() if node is not None else ""
+
+
+def fingerprint(xml, annul=False):
+    return _fingerprint_root(parse(xml), annul)
+
+
+def _fingerprint_root(root, annul=False):
+    node = one(root, "DatosGenerales" if annul else "DatosEmision")
+    if node is None:
+        raise Hold("Faltan los datos fiscales.")
+    if annul:
+        node.attrib.pop("FechaHoraAnulacion", None)
+
+    def pack(el):
+        return [el.tag, sorted(el.attrib.items()), (el.text or "").strip(),
+                [pack(c) for c in el if isinstance(c.tag, str)]]
+    return hashlib.sha256(json.dumps(pack(node)).encode()).hexdigest()
+
+
+def sale_keys(xml):
+    """Screening only. Never substitute these keys for fiscal verification."""
+    from decimal import Decimal, InvalidOperation
+
+    def number(raw):
+        try:
+            n = Decimal(raw)
+            if not n.is_finite() or abs(n.adjusted()) > 24 or len(n.as_tuple().digits) > 28:
+                raise Hold("Importe fuera de rango.")
+            return str(n.normalize()) if n else "0"
+        except InvalidOperation:
+            raise Hold("Importe FEL inválido.") from None
+
+    def hashed(parts):
+        return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+    data = one(parse(xml), "DatosEmision")
+    if data is None:
+        raise Hold("Falta el detalle de la venta.")
+    info = one(data, "DatosGenerales")
+    buyer = one(data, "Receptor")
+    if info is None or buyer is None or not info.get("Tipo") or not info.get("CodigoMoneda"):
+        raise Hold("Faltan datos para revisar duplicados.")
+    amount = "/".join([info.get("Tipo"), info.get("CodigoMoneda"), number(value(data, "GranTotal"))])
+    # Aggregate exact decimal quantities and line totals, independent of scan order.
+    # This screening key must never be used for the certified XML comparison.
+    from decimal import localcontext
+    import unicodedata
+    groups = {}
+    with localcontext() as ctx:
+        ctx.prec = 96
+        for line in data.xpath("./*[local-name()='Items']/*[local-name()='Item']"):
+            parts = {}
+            for child in line.iterdescendants():
+                if not isinstance(child.tag, str):
+                    continue
+                tag = etree.QName(child).localname
+                if tag in ("Descripcion", "Cantidad", "Total"):
+                    if tag in parts:
+                        raise Hold("Respuesta ambigua.")
+                    parts[tag] = (child.text or "").strip()
+            desc = " ".join(unicodedata.normalize("NFKC", parts.get("Descripcion", "")).casefold().split())
+            qty, total = groups.get(desc, (Decimal(0), Decimal(0)))
+            groups[desc] = (qty + Decimal(number(parts.get("Cantidad", ""))),
+                            total + Decimal(number(parts.get("Total", ""))))
+        items = sorted((desc, number(qty), number(total)) for desc, (qty, total) in groups.items())
+    if not items:
+        raise Hold("Documento sin líneas.")
+    basket = "v8:" + hashed([amount, items])
+    return amount, basket, hashed([basket, sorted(buyer.attrib.items())])
+
+
+def validate(xml, digest):
+    root = parse(xml)
+    auth = one(root, "NumeroAutorizacion")
+    if auth is None or not (auth.get("Serie") or "").strip() or not (auth.get("Numero") or "").strip():
+        raise Hold("Autorización incompleta.")
+    try:
+        uid = str(uuid.UUID(value(root, "NumeroAutorizacion"))).upper()
+    except ValueError:
+        raise Hold("UUID fiscal inválido.") from None
+    if _fingerprint_root(root) != digest:
+        raise Hold("El DTE recibido no coincide con la venta.")
+    return uid
+
+
+def check_reply(root, operation, secrets=()):
+    # The outer status refers to the call. estado_documento has its own status.
+    status = root.xpath("./*[local-name()='tipo_respuesta']")
+    if len(status)>1:
+        raise Hold("Respuesta ambigua en " + operation)
+    codes, details = [], []
+    for element in root.iter():
+        if not isinstance(element.tag,str):
+            continue
+        tag = etree.QName(element).localname.lower()
+        if tag not in ("cod_error","desc_error","codigo_error","descripcion_error","descripcion_errores"):
+            continue
+        text = " ".join((element.text or "").split())
+        if not text:
+            continue
+        for secret in secrets:
+            if secret:
+                text=text.replace(secret,"[oculto]")
+        text=re.sub(r"<.*?>|[a-zA-Z0-9_./+=-]{25,}|[0-9]{8,}","[oculto]",text)
+        (codes if tag.startswith("cod") else details).append(text[:350])
+    if codes or details or (status and (status[0].text or "").strip()!="0"):
+        msg=" · ".join((codes[:1]+details[:2])) or "Sin confirmación"
+        raise Hold(operation+" · "+msg)
+
+
+def checked_xml(xml, uid):
+    if uid:
+        try:
+            expected = str(uuid.UUID(uid)).upper()
+        except (ValueError, TypeError, AttributeError):
+            raise Hold("UUID no válido en la respuesta.") from None
+        if not xml or value(parse(xml), "NumeroAutorizacion").upper() != expected:
+            raise Hold("La autorización no coincide con el XML. Conciliar.")
+    return xml
+
+
+# Lease only a transport, never the Session, credentials, headers or cookie jar.
+# Exclusive checkout avoids sharing mutable adapters between in-flight calls.
+_idle = {}
+_idle_lock = Lock()
+_MAX_IDLE = 8
+_IDLE_SECONDS = 45
+
+
+@contextmanager
+def transaction_http(db, journal, test):
+    key = (os.getpid(), db, journal, bool(test))
+    now = monotonic()
+    with _idle_lock:
+        expired = [_idle.pop(k)[1] for k, (stamp, _) in list(_idle.items())
+                   if k[0] != key[0] or now - stamp >= _IDLE_SECONDS]
+        cached = _idle.pop(key, None)
+    for old in expired:
+        old.close()
+    with requests.Session() as session:
+        if cached:
+            session.adapters["https://"].close()
+            session.mount("https://", cached[1])
+        if test:
+            logging.getLogger(__name__).info("FEL QA transporte disponible=%s", bool(cached))
+        yield session
+        # Exceptions discard the entire session. Do not retain proxy credentials.
+        adapter = session.adapters["https://"]
+        if not adapter.proxy_manager:
+            session.adapters.pop("https://")
+            with _idle_lock:
+                previous = _idle.pop(key, None)
+                _idle[key] = (monotonic(), adapter)
+                evicted = _idle.pop(next(iter(_idle))) if len(_idle) > _MAX_IDLE else None
+            for item in (previous, evicted):
+                if item:
+                    item[1].close()
+
+
+class Client:
+    def __init__(self, test, user, password, *, http=None):
+        self.test = test
+        self.http = http if http is not None else requests
+        self.api = "https://%s.ifacere-fel.com/api/" % ("dev2.api" if test else "apiv2")
+        self.signer = "https://%sapi.soluciones-mega.com/api/" % ("dev." if test else "")
+        self.headers = {"Content-Type": "application/xml"}
+        token = value(self.call("solicitarToken", "SolicitaTokenRequest",
+                                usuario=user, apikey=password), "token")
+        if not token:
+            raise Hold("No se obtuvo token.")
+        self.headers["Authorization"] = "Bearer " + token
+
+    def call(self, endpoint, tag, key=None, **fields):
+        body = etree.Element(tag, **({"id": key} if key else {}))
+        for name, data in fields.items():
+            etree.SubElement(body, name).text = etree.CDATA(data) if name == "xml_dte" else data
+        host = self.signer if endpoint == "solicitaFirma" else self.api
+        start = monotonic()
+        response = self.http.post(host + endpoint, headers=self.headers.copy(),
+                                 data=etree.tostring(body, encoding="UTF-8", xml_declaration=True),
+                                 timeout=(4, 20), allow_redirects=False)
+        if self.test:
+            logging.getLogger(__name__).info("FEL QA %s %.0f ms", endpoint, 1000 * (monotonic() - start))
+        if not 200 <= response.status_code < 300:
+            raise Hold("HTTP %s." % response.status_code)
+        if len(response.content) > 16 * 1024 * 1024:
+            raise Hold("Respuesta demasiado grande. Revisar el intento original.")
+        root=parse(response.content)
+        if endpoint!="solicitarToken":
+            check_reply(root,endpoint,[self.headers.get("Authorization","").removeprefix("Bearer ")])
+        return root
+
+    def recover(self, key):
+        result = self.call("verificarDocumento", "VerificaDocumentoRequest", key)
+        check_reply(result,"verificarDocumento")
+        xml = value(result, "xml_dte")
+        uid = value(result, "uuid")
+        if not xml and uid:
+            xml = self.download(uid)
+        if not xml:
+            raise Hold("Sin XML confirmado. Solo se permiten consultas.")
+        return checked_xml(xml, uid)
+
+    def download(self, uid):
+        reply = self.call("retornarXML", "RetornaXMLRequest", uuid=uid)
+        check_reply(reply,"retornarXML")
+        xml = value(reply, "xml_dte")
+        if not xml or value(parse(xml), "NumeroAutorizacion").upper() != uid.upper():
+            raise Hold("XML ajeno o incompleto.")
+        return xml
+
+
+_UNREAD = object()
+
+
+def execute(log, client, key, xml, annul=False, query_only=False, *, previous=_UNREAD):
+    digest = fingerprint(xml, annul)
+    if previous is _UNREAD:
+        previous = log.lookup(key)
+    if previous:
+        old_digest, result = previous
+        if digest != old_digest:
+            raise Hold("Cambió el documento. Conciliar el intento original.")
+        if result:
+            if not annul:
+                validate(result, digest)
+            return result
+        if annul:
+            raise Hold("Anulación sin confirmar. Consultar al certificador.")
+        log.claim_query(key)
+        client = client() if callable(client) else client
+        result = client.recover(key)
+    else:
+        if query_only:
+            raise Hold("Sin intento registrado. No se emitió.")
+        client = client() if callable(client) else client
+        signed = value(client.call("solicitaFirma", "FirmaDocumentoRequest", key,
+                                   xml_dte=xml), "xml_dte")
+        if not signed or fingerprint(signed, annul) != digest:
+            raise Hold("Firma ausente o documento alterado.")
+        # This INSERT commits independently BEFORE the sole irreversible HTTP call.
+        log.reserve(key, digest)
+        if annul:
+            reply = client.call("anularDocumentoXML", "AnulaDocumentoXMLRequest", key,
+                                xml_dte=signed)
+            check_reply(reply,"anularDocumentoXML")
+            result = str(uuid.UUID(value(reply, "uuid"))).upper()
+        else:
+            reply = client.call("registrarDocumentoUuid", "RegistraDocumentoRequest", key,
+                                xml_dte=signed)
+            check_reply(reply,"registrarDocumentoUuid")
+            result = checked_xml(value(reply, "xml_dte") or client.recover(key),
+                                 value(reply, "uuid"))
+    uid = result if annul else validate(result, digest)
+    log.finish(key, uid, result)
+    return result
+
+
+# Anonymous HEADs only. Take a distinct adapter so a late warm-up can never
+# evict a transport that has already processed a sale.
+_prepared = {}
+
+
+def prepare_transport(db, journal, test):
+    key = (os.getpid(), db, journal, bool(test))
+    now = monotonic()
+    with _idle_lock:
+        for k in list(_prepared):
+            if now - _prepared[k] >= _IDLE_SECONDS:
+                del _prepared[k]
+        if key in _prepared or len(_prepared) >= 32:
+            return False
+        if key in _idle and now - _idle[key][0] < _IDLE_SECONDS:
+            return False
+        _prepared[key] = now
+    hosts = ("dev2.api.ifacere-fel.com", "dev.api.soluciones-mega.com") if test else (
+        "apiv2.ifacere-fel.com", "api.soluciones-mega.com")
+    try:
+        with requests.Session() as session:
+            for host in hosts:
+                with session.head("https://" + host + "/", timeout=(3, 2),
+                                  auth=lambda request: request, allow_redirects=False):
+                    session.cookies.clear()
+            adapter = session.adapters["https://"]
+            if adapter.proxy_manager:
+                return False
+            with _idle_lock:
+                previous = _idle.get(key)
+                if previous and previous[0] >= now:
+                    return False
+                if not previous and len(_idle) >= _MAX_IDLE:
+                    return False
+                _idle[key] = (monotonic(), session.adapters.pop("https://"))
+            if previous:
+                previous[1].close()
+            return True
+    except (requests.RequestException, OSError):
+        return False

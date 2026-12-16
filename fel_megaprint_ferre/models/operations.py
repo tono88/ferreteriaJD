@@ -1,0 +1,476 @@
+import logging
+from time import monotonic
+from datetime import datetime, timedelta
+
+from lxml import etree
+import requests
+from psycopg2 import IntegrityError
+
+from odoo import fields, models
+from odoo.exceptions import UserError
+
+from .clean import _sanitize_dte_xml
+from .engine import transaction_http, Client, Hold, execute, identity, validate, sale_keys, fingerprint, check_environment
+
+_logger = logging.getLogger(__name__)
+_ANNUL = object()
+
+LEGACY = (
+    'account_fel_megaprint_post_bypass_fixed_ferre', 'megaprint_fel_block_post_safe_ferre',
+    'fel_megaprint_sanitize_v3_ferre', 'fel_megaprint_annul_patch_ferre',
+    'ferreteria_fel_nc_annul_qa_fix_ferre', 'ferreteria_fel_nc_annul_qa_fix',
+    'megaprint_fel_credentials_test_ferre',
+)
+
+
+class Journal:
+    """No FK to uncommitted orders. Each registry cursor commits on clean exit."""
+    def __init__(self, env, company, test, kind, source, reference, journal):
+        self.registry = env.registry
+        self.actor = env.uid
+        self.amount = self.basket = self.approval = None
+        self.meta = (company, test, kind, source, reference, journal)
+
+    def lookup(self, key):
+        with self.registry.cursor() as cr:
+            cr.execute("SELECT digest, result FROM jb_fel_log WHERE request_key=%s", (key,))
+            return cr.fetchone()
+
+    def check_origin(self, key):
+        company, test, kind, source, ref, journal = self.meta
+        with self.registry.cursor() as cr:
+            cr.execute("""SELECT request_key, test, journal_id, reference, digest, result FROM jb_fel_log
+                WHERE company_id=%s AND kind=%s AND (source=%s OR reference=%s)""",
+                       (company, kind, source, ref))
+            rows = cr.fetchall()
+            for row in rows:
+                if row[:4] != (key, test, journal, ref):
+                    raise Hold("Ya existe un intento con otro diario, ambiente o pedido. Revise Seguimiento MegaPrint.")
+
+            return rows[0][4:] if rows else None
+
+    def check_similar(self, key, xml, keys=None):
+        company, test, kind, source, ref, journal = self.meta
+        self.amount, self.basket, target = keys or sale_keys(xml)
+        now = datetime.utcnow()
+        with self.registry.cursor() as cr:
+            cr.execute("""SELECT l.reference FROM jb_fel_log l
+                WHERE l.company_id=%s AND l.test=%s AND l.kind=%s AND l.request_key<>%s
+                  AND (l.amount_key=%s OR l.amount_key IS NULL)
+                  AND NOT EXISTS (SELECT 1 FROM account_move m WHERE m.jb_request=l.request_key)
+                LIMIT 1""", (company, test, kind, key, self.amount))
+            match = cr.fetchone()
+            if match:
+                raise Hold("Hay una emisión pendiente (%s). Conciliar el original en Seguimiento MegaPrint." % match[0])
+            cr.execute("""SELECT l.request_key,l.reference FROM jb_fel_log l
+                JOIN account_move m ON m.jb_request=l.request_key
+                WHERE l.company_id=%s AND l.test=%s AND l.kind=%s AND l.request_key<>%s
+                  AND l.basket=%s AND (coalesce(l.finished,l.created)>=%s
+                    OR EXISTS (SELECT 1 FROM jb_fel_review r WHERE r.previous_key=l.request_key
+                               AND r.target_key=%s AND r.consumed_at IS NULL))
+                ORDER BY l.id DESC LIMIT 1""",
+                       (company, test, kind, key, self.basket, now - timedelta(hours=24), key))
+            previous = cr.fetchone()
+            if not previous:
+                return
+            args = (previous[0], key, target, journal, ref)
+            cr.execute("""INSERT INTO jb_fel_review
+                (previous_key,target_key,signature,journal_id,reference,company_id,original,amount_key,created,test,requested_by)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                       args + (company, previous[1], self.amount, now, test, self.actor))
+            cr.execute("""SELECT id FROM jb_fel_review WHERE previous_key=%s AND target_key=%s
+                AND signature=%s AND journal_id=%s AND reference=%s
+                AND approved_at>=%s AND consumed_at IS NULL""", args + (now - timedelta(minutes=5),))
+            approved = cr.fetchone()
+            if approved:
+                self.approval = approved[0]
+                return
+        # Raise outside the autonomous transaction so the review persists.
+        raise Hold("Venta similar a %s. Si es otra compra, solicite revisión contable en Coincidencias MegaPrint." % previous[1])
+
+    def reserve(self, key, digest):
+        if self.meta[2] == "Emisión" and not self.basket:
+            raise Hold("Falta verificar coincidencias.")
+        try:
+            with self.registry.cursor() as cr:
+                if self.approval:
+                    now = datetime.utcnow()
+                    cr.execute("""UPDATE jb_fel_review SET consumed_at=%s WHERE id=%s AND target_key=%s
+                        AND consumed_at IS NULL AND approved_at>=%s""",
+                               (now, self.approval, key, now - timedelta(minutes=5)))
+                    if cr.rowcount != 1:
+                        raise Hold("Autorización agotada o vencida.")
+                cr.execute("""INSERT INTO jb_fel_log
+                    (request_key,digest,company_id,test,kind,source,reference,journal_id,amount_key,basket)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                           (key, digest) + self.meta + (self.amount, self.basket))
+        except IntegrityError:
+            raise Hold("Ya existe una operación para esta referencia. Conciliar.") from None
+
+    def claim_query(self, key):
+        with self.registry.cursor() as cr:
+            cr.execute("""UPDATE jb_fel_log SET checked=now() AT TIME ZONE 'UTC'
+                          WHERE request_key=%s AND auth IS NULL
+                          AND (checked IS NULL OR checked < (now() AT TIME ZONE 'UTC') - interval '15 seconds')""", (key,))
+            if not cr.rowcount:
+                raise Hold("Espere 15 segundos antes de consultar nuevamente.")
+
+    def finish(self, key, uid, result):
+        # The signed and certified payload fingerprints have both been verified.
+        keys = (self.amount, self.basket)
+        if self.meta[2] == "Emisión" and not self.basket:
+            keys = sale_keys(result)[:2]
+        try:
+            with self.registry.cursor() as cr:
+                cr.execute("""UPDATE jb_fel_log SET auth=%s, result=%s, finished=%s, amount_key=%s, basket=%s
+                              WHERE request_key=%s AND (auth IS NULL OR auth=%s)""",
+                           (uid, result, datetime.utcnow()) + keys + (key, uid))
+                if cr.rowcount != 1:
+                    raise Hold("Conflicto de autorización.")
+        except IntegrityError:
+            raise Hold("La autorización ya está vinculada a otra operación.") from None
+
+
+def client(journal, test, *, http=None):
+    if bool(journal.company_id.pruebas_fel) != test:
+        raise Hold("El ambiente del diario cambió.")
+    if not journal.usuario_fel or not journal.clave_fel:
+        raise Hold("Faltan credenciales del diario.")
+    return Client(test, journal.usuario_fel, journal.clave_fel, http=http)
+
+
+class Move(models.Model):
+    _inherit = "account.move"
+
+    jb_request = fields.Char(copy=False, readonly=True)
+    jb_annul_request = fields.Char(copy=False, readonly=True)
+    _sql_constraints = [
+        ("jb_request_unique", "unique(jb_request)", "Solicitud FEL ya utilizada."),
+        ("jb_annul_unique", "unique(jb_annul_request)", "Anulación ya vinculada."),
+    ]
+
+    def _jb_environment(self):
+        self.ensure_one()
+        try:
+            check_environment(self.env.cr.dbname, self.company_id.pruebas_fel,
+                              self.env["ir.config_parameter"].sudo().get_param("jb.fel.live_db"))
+        except Hold as exc:
+            raise UserError(str(exc)) from None
+
+    def _jb_note(self, body, **kwargs):
+        # The XML and the autonomous ledger are authoritative. Chatter is optional.
+        try:
+            with self.env.cr.savepoint():
+                self.with_context(mail_notify_force_send=False).message_post(
+                    body=body, subtype_xmlid="mail.mt_note", **kwargs)
+        except (UserError, OSError):
+            _logger.warning("FEL: nota interna omitida para factura %s", self.id)
+
+    def _jb_protect(self, copying=False):
+        if self.env.context.get("jb_annul_guard") is _ANNUL:
+            return
+        for move in self:
+            if not copying and move.jb_request and move.firma_fel:
+                raise UserError("Factura certificada. Use la anulación FEL o una nota de crédito según corresponda.")
+            if move.state == "draft" and move.id and move.is_sale_document(include_receipts=True):
+                origins = ["move/%s" % move.id] + [
+                    "pos/" + o.uuid for o in move.sudo().pos_order_ids if o.uuid]
+                with self.env.registry.cursor() as cr:
+                    cr.execute("SELECT 1 FROM jb_fel_log WHERE source = ANY(%s) LIMIT 1", (origins,))
+                    if cr.fetchone():
+                        raise UserError("Hay una solicitud FEL previa. Conserve la factura original y revise Seguimiento MegaPrint.")
+
+    def copy(self, default=None):
+        self._jb_protect(copying=True)
+        return super().copy(default)
+
+    def unlink(self):
+        self._jb_protect()
+        return super().unlink()
+
+    def button_draft(self):
+        self._jb_protect()
+        return super().button_draft()
+
+    def button_cancel(self):
+        self._jb_protect()
+        return super().button_cancel()
+
+    def _jb_source(self):
+        self.ensure_one()
+        orders = self.sudo().pos_order_ids
+        self.env.cr.execute("SELECT last_move,last_session FROM jb_fel_cutover")
+        last_move, last_session = self.env.cr.fetchone()
+        if orders:
+            if len(orders) != 1 or not orders.uuid or not orders.pos_reference:
+                raise UserError("Se requiere un único pedido con UUID y referencia POS.")
+            if self.id <= last_move or orders.session_id.id <= last_session:
+                raise UserError("Sesión anterior al cambio FEL. Conciliar antes de emitir.")
+            quote = getattr(self, "ferreteria_pos_sale_order_id", False)
+            ref = "quote/%s" % quote.id if quote and self.move_type == "out_invoice" else "ticket/" + orders.pos_reference
+            return "pos/" + orders.uuid, ref
+        if self.id <= last_move or self.env.context.get("jb_from_pos"):
+            raise UserError("Factura histórica o pedido POS sin identificar. Conciliar antes de emitir.")
+        return "move/%s" % self.id, "move/%s" % self.id
+
+    def _jb_run(self, annul=False):
+        self.ensure_one()
+        if self.env["ir.module.module"].sudo().search_count([
+                ("name", "in", LEGACY), ("state", "in", ["installed", "to upgrade", "to remove"])]):
+            raise UserError("Hay extensiones MegaPrint anteriores activas. Revisar la migración.")
+        test = bool(self.company_id.pruebas_fel)
+        self._jb_environment()
+        kind = "Anulación" if annul else "Emisión"
+        if annul:
+            source = ref = "anular/" + self.firma_fel.upper()
+        else:
+            source, ref = self._jb_source()
+        scope = [self.company_id.id, self.env.cr.dbname] if test else self.company_id.id
+        key = identity(scope, test, kind, source)
+        self.env.cr.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0))", (key,))
+        if not self.env.cr.fetchone()[0]:
+            raise UserError("FEL en proceso. Espere y conserve el mismo pedido. %s" % key)
+        log = Journal(self.env, self.company_id.id, test, kind, source, ref, self.journal_id.id)
+        tree = self.dte_anulacion() if annul else self.dte_documento()
+        xml = etree.tostring(tree, encoding="unicode")
+        if not annul:
+            xml = _sanitize_dte_xml(xml)
+        try:
+            previous = log.check_origin(key)
+            if not annul and previous and previous[0] == fingerprint(xml):
+                # R6 did not store screening keys before receiving a certified XML.
+                with self.env.registry.cursor() as cr:
+                    cr.execute("""UPDATE jb_fel_log SET amount_key=%s,basket=%s
+                        WHERE request_key=%s AND amount_key IS NULL AND digest=%s""",
+                               sale_keys(xml)[:2] + (key, previous[0]))
+            if not annul and not previous:
+                keys = sale_keys(xml)
+                amount = keys[0]
+                guard = "jb-content/%s/%s/%s" % (self.company_id.id, test, amount)
+                self.env.cr.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0))", (guard,))
+                if not self.env.cr.fetchone()[0]:
+                    raise Hold("Hay una venta del mismo importe en proceso. Espere y revise el ticket.")
+                log.check_similar(key, xml, keys)
+
+            # Always create a fresh client and token. Cached results need no API.
+            with transaction_http(self.env.cr.dbname, self.journal_id.id, test) as http:
+                def api():
+                    return client(self.journal_id, test, http=http)
+
+                result = execute(log, api, key, xml, annul, query_only=bool(previous), previous=previous)
+            if not annul and previous and previous[1]:
+                # An old cached authorization can be linked long after a crash.
+                # Restart the screening window without sending anything.
+                with self.env.registry.cursor() as cr:
+                    cr.execute("UPDATE jb_fel_log SET finished=%s WHERE request_key=%s",
+                               (datetime.utcnow(), key))
+            return key, result
+        except (Hold, requests.RequestException, ValueError, etree.XMLSyntaxError) as exc:
+            _logger.info("FEL detenida solicitud=%s uid=%s diario=%s causa=%s", key, self.env.uid,
+                         self.journal_id.id, type(exc).__name__)
+            msg = str(exc) if isinstance(exc, Hold) else "Respuesta no confirmada."
+            raise UserError("%s FEL %s. Conserve el pedido original. No cree otra venta ni vuelva a cobrar." %
+                            (msg, key)) from None
+
+    def _post(self, soft=True):
+        for move in self.filtered(lambda m: m.state == "draft" and m.is_invoice()):
+            if move.is_sale_document(include_receipts=True) and not move.requiere_certificacion("megaprint"):
+                move._jb_protect()
+        posting_start = monotonic()
+        posted = super()._post(soft=soft)
+        posting_ms = (monotonic() - posting_start) * 1000
+        for move in posted:
+            if move.state != "posted" or not move.requiere_certificacion("megaprint"):
+                continue
+            if move.fel_annulled:
+                raise UserError("El DTE ya está anulado.")
+            if move.firma_fel or move.serie_fel or move.numero_fel:
+                raise UserError("El documento ya tiene datos FEL. Revisar antes de volver a publicar.")
+            emission_start = monotonic()
+            key, xml = move._jb_run()
+            storage_start = monotonic()
+            move._fel_store_certified_xml(move, xml, request_key=key, apply_na=True)
+            move._jb_note("MegaPrint FEL %s · %s" % (key, move.firma_fel),
+                          attachments=[("DTE.xml", xml.encode())])
+            if move.company_id.pruebas_fel:
+                _logger.info("FEL QA contabilizar_lote=%.0f emision=%.0f guardar_y_nota=%.0f ms",
+                             posting_ms, 1000 * (storage_start - emission_start),
+                             1000 * (monotonic() - storage_start))
+        return posted
+
+    def action_recover_megaprint_certified_xml(self):
+        self.check_access("write")
+        for move in self:
+            if not move.firma_fel:
+                raise UserError("Falta el UUID fiscal.")
+            try:
+                move._jb_environment()
+                xml = client(move.journal_id, bool(move.company_id.pruebas_fel)).download(move.firma_fel)
+            except (Hold, requests.RequestException, ValueError, etree.XMLSyntaxError):
+                raise UserError("No se pudo verificar el XML de esta autorización.") from None
+            if move.jb_request:
+                with self.env.registry.cursor() as cr:
+                    cr.execute("SELECT digest,auth FROM jb_fel_log WHERE request_key=%s", (move.jb_request,))
+                    row = cr.fetchone()
+                if not row or row[1] != move.firma_fel.upper():
+                    raise UserError("El UUID no coincide con el registro FEL.")
+                try:
+                    validate(xml, row[0])
+                except Hold as exc:
+                    raise UserError(str(exc)) from None
+            move._fel_store_certified_xml(move, xml, apply_na=True)
+        return True
+
+    def action_annul_fel_megaprint(self):
+        self.ensure_one()
+        self.check_access("write")
+        if not self.env.user.has_group("account.group_account_manager"):
+            raise UserError("Se requiere un responsable de contabilidad.")
+        for move in self:
+            if move.state != "posted" or move.fel_annulled or not move.firma_fel or not move.requiere_certificacion("megaprint"):
+                raise UserError("Se requiere un DTE certificado, publicado y vigente.")
+            key, auth = move._jb_run(annul=True)
+            move = move.with_context(jb_annul_guard=_ANNUL)
+            move.button_draft()
+            move.button_cancel()
+            move.write({"fel_annulled": True, "jb_annul_request": key})
+            move._jb_note("UUID de anulación: %s" % auth)
+        return True
+
+
+class Order(models.Model):
+    _inherit = "pos.order"
+
+    def _get_invoice_post_context(self):
+        values = super()._get_invoice_post_context()
+        return dict(values, jb_from_pos=True)
+
+
+
+class Operation(models.Model):
+    _name = "jb.fel.operation"
+    _description = "Seguimiento de operaciones MegaPrint"
+    _auto = False
+    _log_access = False
+    _order = "id desc"
+
+    company_id = fields.Many2one("res.company", string="Empresa")
+    journal_id = fields.Many2one("account.journal", string="Diario")
+    created = fields.Datetime(string="Inicio")
+    test = fields.Boolean(string="Pruebas")
+    kind = fields.Char(string="Acción")
+    reference = fields.Char(string="Referencia")
+    source = fields.Char(string="Origen")
+    request_key = fields.Char(string="Solicitud")
+    auth = fields.Char(string="Autorización")
+    status = fields.Char(string="Estado")
+    move_id = fields.Many2one("account.move", string="Factura")
+
+    def init(self):
+        cr = self.env.cr
+        cr.execute("""CREATE TABLE IF NOT EXISTS jb_fel_log (
+            id bigserial PRIMARY KEY, created timestamp DEFAULT (now() AT TIME ZONE 'UTC'),
+            company_id integer NOT NULL, journal_id integer NOT NULL, test boolean NOT NULL,
+            kind text NOT NULL, source text NOT NULL, reference text NOT NULL,
+            request_key text NOT NULL UNIQUE, digest text NOT NULL, result text, auth text, checked timestamp,
+            UNIQUE(company_id,test,kind,reference), UNIQUE(test,kind,auth))""")
+        cr.execute("""ALTER TABLE jb_fel_log ADD COLUMN IF NOT EXISTS amount_key text,
+                    ADD COLUMN IF NOT EXISTS basket text, ADD COLUMN IF NOT EXISTS finished timestamp""")
+        cr.execute("CREATE INDEX IF NOT EXISTS jb_fel_amount_idx ON jb_fel_log(company_id,test,amount_key)")
+        cr.execute("CREATE INDEX IF NOT EXISTS jb_fel_basket_idx ON jb_fel_log(company_id,test,basket,id)")
+        # The replay lookup spans environments. Its predicates intentionally
+        # omit test, so the existing unique index cannot serve the full lookup.
+        cr.execute("CREATE INDEX IF NOT EXISTS jb_fel_ref_idx ON jb_fel_log(company_id,kind,reference)")
+        cr.execute("CREATE INDEX IF NOT EXISTS jb_fel_source_idx ON jb_fel_log(source)")
+        # Refresh only pre-R8 signatures, in bounded batches on upgrade.
+        last = 0
+        while True:
+            cr.execute("""SELECT id,result FROM jb_fel_log WHERE kind='Emisión'
+                AND id>%s AND result IS NOT NULL AND (basket IS NULL OR left(basket,3)<>'v8:')
+                ORDER BY id LIMIT 100""", (last,))
+            rows = cr.fetchall()
+            if not rows:
+                break
+            for last, xml in rows:
+                amount, basket, _ = sale_keys(xml)
+                cr.execute("UPDATE jb_fel_log SET amount_key=%s,basket=%s WHERE id=%s", (amount, basket, last))
+        cr.execute("CREATE INDEX IF NOT EXISTS jb_fel_digest_idx ON jb_fel_log(journal_id,digest)")
+        cr.execute("CREATE UNIQUE INDEX IF NOT EXISTS jb_fel_origin_unique ON jb_fel_log(company_id,kind,source)")
+        cr.execute("""CREATE TABLE IF NOT EXISTS jb_fel_cutover AS
+            SELECT (SELECT coalesce(max(id),0) FROM account_move) AS last_move,
+                   (SELECT coalesce(max(id),0) FROM pos_session) AS last_session""")
+        cr.execute("""CREATE OR REPLACE VIEW jb_fel_operation AS
+            SELECT l.id,l.created,l.company_id,l.journal_id,l.test,l.kind,l.reference,
+                   l.source,l.request_key,l.auth,m.id AS move_id,
+                   CASE WHEN l.auth IS NULL THEN 'Por verificar'
+                        WHEN m.id IS NULL THEN 'Sin vincular' ELSE 'Vinculada' END AS status
+            FROM jb_fel_log l LEFT JOIN account_move m ON
+              (l.kind='Emisión' AND m.jb_request=l.request_key) OR
+              (l.kind='Anulación' AND m.jb_annul_request=l.request_key)""")
+
+    def action_verify(self):
+        self.ensure_one()
+        self.check_access("read")
+        if not self.env.user.has_group("account.group_account_manager"):
+            raise UserError("Solo para responsables de contabilidad.")
+        if self.kind != "Emisión" or self.auth:
+            raise UserError("Solo se consultan emisiones pendientes.")
+        key = self.request_key
+        log = Journal(self.env, self.company_id.id, self.test, self.kind,
+                      self.source, self.reference, self.journal_id.id)
+        try:
+            check_environment(self.env.cr.dbname, self.test,
+                              self.env["ir.config_parameter"].sudo().get_param("jb.fel.live_db"))
+            digest, _ = log.lookup(key)
+            log.claim_query(key)
+            result = client(self.journal_id, self.test).recover(key)
+            log.finish(key, validate(result, digest), result)
+        except (Hold, requests.RequestException, ValueError, etree.XMLSyntaxError) as exc:
+            raise UserError("Consulta sin confirmar. No se reenvió. %s" %
+                            (str(exc) if isinstance(exc, Hold) else key)) from None
+        return {"type": "ir.actions.client", "tag": "reload"}
+
+
+class Review(models.Model):
+    _name = "jb.fel.review"
+    _description = "Coincidencias MegaPrint"
+    _order = "id desc"
+    _rec_name = "reference"
+    _log_access = False
+
+    company_id = fields.Many2one("res.company", required=True)
+    journal_id = fields.Many2one("account.journal", string="Diario nuevo", required=True)
+    reference = fields.Char(string="Nueva referencia", required=True)
+    original = fields.Char(string="Referencia anterior", required=True)
+    amount_key = fields.Char(string="Tipo / moneda / total", required=True)
+    previous_key = fields.Char(required=True)
+    target_key = fields.Char(required=True)
+    signature = fields.Char(required=True)
+    test = fields.Boolean(string="Pruebas")
+    created = fields.Datetime(string="Detección")
+    requested_by = fields.Many2one("res.users", string="Usuario de origen")
+    approved_by = fields.Many2one("res.users", string="Responsable")
+    approved_at = fields.Datetime(string="Aprobación")
+    consumed_at = fields.Datetime(string="Utilizada")
+    _sql_constraints = [
+        ("unique_target", "unique(previous_key,target_key,signature,journal_id,reference)", "Revisión existente."),
+    ]
+
+    def init(self):
+        self.env.cr.execute("CREATE INDEX IF NOT EXISTS jb_review_target_idx ON jb_fel_review(target_key,previous_key) WHERE consumed_at IS NULL")
+
+    def action_approve(self):
+        self.ensure_one()
+        self.check_access("read")
+        if not self.env.user.has_group("account.group_account_manager"):
+            raise UserError("Solo para responsables de contabilidad.")
+        now = datetime.utcnow()
+        self.env.cr.execute('''UPDATE jb_fel_review SET approved_at=%s, approved_by=%s
+            WHERE id=%s AND consumed_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM jb_fel_log WHERE request_key=target_key)
+            AND EXISTS (SELECT 1 FROM account_move WHERE jb_request=previous_key)''',
+                            (now, self.env.uid, self.id))
+        if not self.env.cr.rowcount:
+            raise UserError("Revisión utilizada o sin factura original.")
+        self.invalidate_recordset(["approved_by", "approved_at"])
+        return {"type": "ir.actions.client", "tag": "reload"}
