@@ -48,6 +48,16 @@ class Config(models.Model):
 class Order(models.Model):
     _inherit = "pos.order"
 
+    def _get_valid_session(self, order):
+        # Odoo may redirect a late offline ticket to another open session.
+        # Never reassign a pre-cutover ticket to a session with a new identity.
+        session = self.env["pos.session"].browse(order["session_id"])
+        if session.config_id.jb_fel_enabled:
+            self.env.cr.execute("SELECT last_session FROM jb_fel_cutover")
+            if session.id <= self.env.cr.fetchone()[0]:
+                raise UserError("Ticket de una sesión anterior cerrada. Conserve el pedido y concilie sin cobrar otra vez.")
+        return super()._get_valid_session(order)
+
     @api.model
     def sync_from_ui(self, orders):
         # A second browser or cashier can reach the server before the first

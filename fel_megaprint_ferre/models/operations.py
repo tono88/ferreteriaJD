@@ -217,8 +217,10 @@ class Move(models.Model):
         if orders:
             if len(orders) != 1 or not orders.uuid or not orders.pos_reference:
                 raise UserError("Se requiere un único pedido con UUID y referencia POS.")
-            if self.id <= last_move or orders.session_id.id <= last_session:
+            if self.id <= last_move:
                 raise UserError("Sesión anterior al cambio FEL. Conciliar antes de emitir.")
+            if orders.session_id.id <= last_session:
+                orders.session_id._jb_validate_opening(orders, self)
             quote = getattr(self, "ferreteria_pos_sale_order_id", False)
             ref = "quote/%s" % quote.id if quote and self.move_type == "out_invoice" else "ticket/" + orders.pos_reference
             return "pos/" + orders.uuid, ref
@@ -429,9 +431,13 @@ class Operation(models.Model):
                 cr.execute("UPDATE jb_fel_log SET amount_key=%s,basket=%s WHERE id=%s", (amount, basket, last))
         cr.execute("CREATE INDEX IF NOT EXISTS jb_fel_digest_idx ON jb_fel_log(journal_id,digest)")
         cr.execute("CREATE UNIQUE INDEX IF NOT EXISTS jb_fel_origin_unique ON jb_fel_log(company_id,kind,source)")
+        cr.execute("SELECT to_regclass('jb_fel_cutover')")
+        initial = cr.fetchone()[0] is None
         cr.execute("""CREATE TABLE IF NOT EXISTS jb_fel_cutover AS
             SELECT (SELECT coalesce(max(id),0) FROM account_move) AS last_move,
                    (SELECT coalesce(max(id),0) FROM pos_session) AS last_session""")
+        from .cutover import install_snapshot
+        install_snapshot(cr, initial)
         cr.execute("""ALTER TABLE jb_fel_log ADD COLUMN IF NOT EXISTS signed_annul text,
                     ADD COLUMN IF NOT EXISTS reply_annul text, ADD COLUMN IF NOT EXISTS diagnostic text,
                     ADD COLUMN IF NOT EXISTS actor integer""")
