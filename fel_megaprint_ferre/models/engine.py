@@ -69,7 +69,7 @@ def _fingerprint_root(root, annul=False):
     return hashlib.sha256(json.dumps(pack(node)).encode()).hexdigest()
 
 
-def sale_keys(xml):
+def sale_keys(xml, *, with_consumer=False):
     """Screening only. Never substitute these keys for fiscal verification."""
     from decimal import Decimal, InvalidOperation
 
@@ -118,7 +118,16 @@ def sale_keys(xml):
     if not items:
         raise Hold("Documento sin líneas.")
     basket = "v8:" + hashed([amount, items])
-    return amount, basket, hashed([basket, sorted(buyer.attrib.items())])
+    keys = amount, basket, hashed([basket, sorted(buyer.attrib.items())])
+    if not with_consumer:
+        return keys
+    # This is the effective DTE recipient, not the editable partner master.
+    # Never treat CUI, foreign IDs, or a missing XML attribute as anonymous.
+    recipient = buyer.get("IDReceptor")
+    consumer = (info.get("Tipo") in ("FACT", "FCAM", "FPEQ", "FCAP")
+                and recipient is not None and recipient.strip().upper() in ("", "CF", "C/F")
+                and not (buyer.get("TipoEspecial") or "").strip())
+    return keys + (consumer,)
 
 
 def validate(xml, digest):

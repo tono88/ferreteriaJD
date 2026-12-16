@@ -52,7 +52,7 @@ class Journal:
 
     def check_similar(self, key, xml, keys=None):
         company, test, kind, source, ref, journal = self.meta
-        self.amount, self.basket, target = keys or sale_keys(xml)
+        self.amount, self.basket, target, consumer = keys or sale_keys(xml, with_consumer=True)
         now = datetime.utcnow()
         with self.registry.cursor() as cr:
             cr.execute("""SELECT l.reference FROM jb_fel_log l
@@ -63,9 +63,22 @@ class Journal:
             match = cr.fetchone()
             if match:
                 raise Hold("Hay una emisión pendiente (%s). Conciliar el original en Seguimiento MegaPrint." % match[0])
+            # Only skip heuristic matching. Origin, amount lock, pending
+            # operations and the unique dispatch reservation still apply.
+            if consumer:
+                return
             cr.execute("""SELECT l.request_key,l.reference FROM jb_fel_log l
                 JOIN account_move m ON m.jb_request=l.request_key
                 WHERE l.company_id=%s AND l.test=%s AND l.kind=%s AND l.request_key<>%s
+                  AND NOT EXISTS (
+                      SELECT 1 FROM jb_fel_log a
+                      WHERE m.state='cancel' AND m.fel_annulled IS TRUE
+                        AND m.company_id=l.company_id AND upper(m.firma_fel)=l.auth
+                        AND a.request_key=m.jb_annul_request AND a.kind='Anulación'
+                        AND a.company_id=l.company_id AND a.test=l.test
+                        AND a.source='anular/' || l.auth AND a.reference=a.source
+                        AND a.auth IS NOT NULL AND a.auth<>'' AND a.result=a.auth
+                        AND a.finished IS NOT NULL AND length(a.reply_annul)>0)
                   AND l.basket=%s AND (coalesce(l.finished,l.created)>=%s
                     OR EXISTS (SELECT 1 FROM jb_fel_review r WHERE r.previous_key=l.request_key
                                AND r.target_key=%s AND r.consumed_at IS NULL))
@@ -259,7 +272,7 @@ class Move(models.Model):
                         WHERE request_key=%s AND amount_key IS NULL AND digest=%s""",
                                sale_keys(xml)[:2] + (key, previous[0]))
             if not annul and not previous:
-                keys = sale_keys(xml)
+                keys = sale_keys(xml, with_consumer=True)
                 amount = keys[0]
                 guard = "jb-content/%s/%s/%s" % (self.company_id.id, test, amount)
                 self.env.cr.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0))", (guard,))
