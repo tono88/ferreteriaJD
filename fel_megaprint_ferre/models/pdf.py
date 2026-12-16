@@ -16,6 +16,58 @@ class AccountMove(models.Model):
             raise UserError("No se puede desmarcar una anulación FEL.")
         return super().write(vals)
 
+    def _jb_annul_record(self, key):
+        with self.env.registry.cursor() as cr:
+            cr.execute("""SELECT auth,signed_annul,reply_annul FROM jb_fel_log
+                        WHERE request_key=%s AND company_id=%s AND test=%s AND kind='Anulación'
+                        AND journal_id=%s AND source=%s AND auth IS NOT NULL""",
+                       (key,self.company_id.id,bool(self.company_id.pruebas_fel),self.journal_id.id,
+                        "anular/" + self.firma_fel.upper()))
+            return cr.fetchone()
+
+    def _jb_fetch_pdf(self, api, uid, signed=None, annul=False):
+        import uuid
+        for mode in (0, 1):
+            try:
+                params = {"uuid": str(uuid.UUID(uid)).upper()}
+                if mode:
+                    if annul and not signed:
+                        break
+                    params["xml_dte"] = signed or api.download(uid)
+                reply = api.call("retornarPDF", "RetornaPDFRequest", **params)
+                echoed = value(reply, "uuid")
+                if echoed and echoed.upper() != uid.upper():
+                    raise Hold("El PDF corresponde a otro UUID.")
+                payload = value(reply, "pdf") or value(reply, "PDF")
+                data = base64.b64decode("".join(payload.split()), validate=True)
+                if data.startswith(b"%PDF-") and b"%%EOF" in data[-2048:]:
+                    filename = ("Anulacion_" if annul else "DTE_") + params["uuid"][:18] + ".pdf"
+                    self.write({"pdf_fel": base64.b64encode(data), "name_pdf_fel": filename})
+                    self._jb_note("PDF FEL actualizado desde MegaPrint.", attachments=[(filename, data)])
+                    return True
+            except (Hold, ValueError, etree.XMLSyntaxError):
+                continue
+        return False
+
+    def _jb_annul_evidence(self, key, auth, api):
+        row = self._jb_annul_record(key)
+        if not row or row[0] != auth:
+            raise UserError("Anulación confirmada. Revise la bitácora antes de cancelar localmente.")
+        files = [("fel_anulacion_%s_%s.xml" % (part, auth), content.encode())
+                 for part, content in zip(("firmada", "respuesta"), row[1:]) if content]
+        if files:
+            self._jb_note("Evidencia de anulación FEL " + auth, attachments=files)
+        # Remote acceptance is durable. Optional PDF failures must never undo it.
+        try:
+            with self.env.cr.savepoint():
+                if self._jb_fetch_pdf(api(), auth, row[1], True):
+                    return
+        except Exception:
+            import logging
+            logging.getLogger(__name__).warning("FEL: PDF de anulación pendiente %s", key)
+        self._jb_note("Anulación aceptada. PDF de anulación pendiente. Use Actualizar PDF FEL. "
+                      "El PDF anterior no acredita la anulación.")
+
     def action_refresh_fel_pdf_megaprint(self):
         self.check_access("write")
         if not self.env.user.has_group("account.group_account_manager"):
@@ -27,17 +79,23 @@ class AccountMove(models.Model):
                 raise UserError("Se requiere autorización FEL y credenciales del diario.")
             try:
                 api = Client(move.company_id.pruebas_fel, j.usuario_fel, j.clave_fel)
-                params = {"uuid": move.firma_fel}
-                for attempt in range(2):
-                    reply = api.call("retornarPDF", "RetornaPDFRequest", **params)
-                    payload = value(reply, "pdf") or value(reply, "PDF")
-                    if payload and base64.b64decode(payload).startswith(b"%PDF-"):
-                        move.write({"pdf_fel": payload, "name_pdf_fel": "DTE_%s.pdf" % move.id})
-                        break
-                    if not attempt:
-                        params["xml_dte"] = api.download(move.firma_fel)
-                else:
+                row = move._jb_annul_record(move.jb_annul_request) if move.jb_annul_request else None
+                if row and move._jb_fetch_pdf(api, row[0], row[1], True):
+                    continue
+                if move.fel_annulled and not row:
+                    # Legacy chatter may be edited. Require a stored response attachment.
+                    from .engine import parse
+                    files = self.env["ir.attachment"].search([
+                        ("res_model", "=", "account.move"), ("res_id", "=", move.id),
+                        ("name", "=", "fel_anulacion_respuesta_%s.xml" % move.firma_fel)])
+                    if len(files) == 1:
+                        uid = value(parse(files.raw), "uuid")
+                        if uid and move._jb_fetch_pdf(api, uid, annul=True):
+                            continue
+                if not move._jb_fetch_pdf(api, move.firma_fel):
                     raise Hold()
+                if move.fel_annulled:
+                    move._jb_note("Se recuperó el PDF del UUID original. Compruebe la constancia de anulación.")
             except (Hold, requests.RequestException, ValueError, etree.XMLSyntaxError):
                 raise UserError("No se obtuvo el PDF. No se modificó la certificación.") from None
         return True

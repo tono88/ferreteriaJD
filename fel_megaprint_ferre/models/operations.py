@@ -14,6 +14,7 @@ from .engine import transaction_http, Client, Hold, execute, identity, validate,
 
 _logger = logging.getLogger(__name__)
 _ANNUL = object()
+_RECOVERY = object()
 
 LEGACY = (
     'account_fel_megaprint_post_bypass_fixed_ferre', 'megaprint_fel_block_post_safe_ferre',
@@ -101,11 +102,20 @@ class Journal:
                     if cr.rowcount != 1:
                         raise Hold("Autorización agotada o vencida.")
                 cr.execute("""INSERT INTO jb_fel_log
-                    (request_key,digest,company_id,test,kind,source,reference,journal_id,amount_key,basket)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                           (key, digest) + self.meta + (self.amount, self.basket))
+                    (request_key,digest,company_id,test,kind,source,reference,journal_id,amount_key,basket,actor)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                           (key, digest) + self.meta + (self.amount, self.basket, self.actor))
         except IntegrityError:
             raise Hold("Ya existe una operación para esta referencia. Conciliar.") from None
+
+    def diagnostic(self, key, message):
+        # Only local status codes, never payloads or exception strings.
+        try:
+            with self.registry.cursor() as cr:
+                cr.execute("UPDATE jb_fel_log SET diagnostic=%s WHERE request_key=%s AND auth IS NULL",
+                           (message, key))
+        except Exception:
+            _logger.warning("FEL: diagnóstico no disponible para %s", key)
 
     def claim_query(self, key):
         with self.registry.cursor() as cr:
@@ -122,11 +132,14 @@ class Journal:
             keys = sale_keys(result)[:2]
         try:
             with self.registry.cursor() as cr:
-                cr.execute("""UPDATE jb_fel_log SET auth=%s, result=%s, finished=%s, amount_key=%s, basket=%s
+                cr.execute("""UPDATE jb_fel_log SET auth=%s, result=%s, finished=%s, amount_key=%s, basket=%s, diagnostic=NULL
                               WHERE request_key=%s AND (auth IS NULL OR auth=%s)""",
                            (uid, result, datetime.utcnow()) + keys + (key, uid))
                 if cr.rowcount != 1:
                     raise Hold("Conflicto de autorización.")
+                if getattr(self, "annul_files", None):
+                    cr.execute("UPDATE jb_fel_log SET signed_annul=%s,reply_annul=%s WHERE request_key=%s",
+                               self.annul_files + (key,))
         except IntegrityError:
             raise Hold("La autorización ya está vinculada a otra operación.") from None
 
@@ -254,10 +267,16 @@ class Move(models.Model):
 
             # Always create a fresh client and token. Cached results need no API.
             with transaction_http(self.env.cr.dbname, self.journal_id.id, test) as http:
+                current = None
                 def api():
-                    return client(self.journal_id, test, http=http)
+                    nonlocal current
+                    if current is None:
+                        current = client(self.journal_id, test, http=http)
+                    return current
 
                 result = execute(log, api, key, xml, annul, query_only=bool(previous), previous=previous)
+                if annul:
+                    self._jb_annul_evidence(key, result, api)
             if not annul and previous and previous[1]:
                 # An old cached authorization can be linked long after a crash.
                 # Restart the screening window without sending anything.
@@ -268,11 +287,18 @@ class Move(models.Model):
         except (Hold, requests.RequestException, ValueError, etree.XMLSyntaxError) as exc:
             _logger.info("FEL detenida solicitud=%s uid=%s diario=%s causa=%s", key, self.env.uid,
                          self.journal_id.id, type(exc).__name__)
+            log.diagnostic(key, "Consultar antes de reintentar · " + type(exc).__name__)
+            if annul:
+                raise UserError("Anulación no confirmada. Verifique el DTE con MegaPrint. No repita la anulación. " + key) from None
             msg = str(exc) if isinstance(exc, Hold) else "Respuesta no confirmada."
             raise UserError("%s FEL %s. Conserve el pedido original. No cree otra venta ni vuelva a cobrar." %
                             (msg, key)) from None
 
     def _post(self, soft=True):
+        recovery = self.env.context.get("jb_recovery")
+        if (isinstance(recovery, tuple) and len(recovery) == 2 and recovery[0] is _RECOVERY
+                and self.ids == [recovery[1]]):
+            return super(Move, self.with_context(jb_recovery=None))._post(soft=False)
         for move in self.filtered(lambda m: m.state == "draft" and m.is_invoice()):
             if move.is_sale_document(include_receipts=True) and not move.requiere_certificacion("megaprint"):
                 move._jb_protect()
@@ -331,8 +357,12 @@ class Move(models.Model):
                 raise UserError("Se requiere un DTE certificado, publicado y vigente.")
             key, auth = move._jb_run(annul=True)
             move = move.with_context(jb_annul_guard=_ANNUL)
-            move.button_draft()
-            move.button_cancel()
+            try:
+                move.button_draft()
+                move.button_cancel()
+            except UserError as exc:
+                raise UserError("MegaPrint confirmó la anulación %s. Cancelación local pendiente. "
+                                "Revise Seguimiento MegaPrint y concilie sin volver a enviar." % auth) from exc
             move.write({"fel_annulled": True, "jb_annul_request": key})
             move._jb_note("UUID de anulación: %s" % auth)
         return True
@@ -364,6 +394,9 @@ class Operation(models.Model):
     request_key = fields.Char(string="Solicitud")
     auth = fields.Char(string="Autorización")
     status = fields.Char(string="Estado")
+    diagnostic = fields.Char(string="Último diagnóstico")
+    actor = fields.Many2one("res.users", string="Operador")
+    finished = fields.Datetime(string="Confirmación")
     move_id = fields.Many2one("account.move", string="Factura")
 
     def init(self):
@@ -381,7 +414,7 @@ class Operation(models.Model):
         # The replay lookup spans environments. Its predicates intentionally
         # omit test, so the existing unique index cannot serve the full lookup.
         cr.execute("CREATE INDEX IF NOT EXISTS jb_fel_ref_idx ON jb_fel_log(company_id,kind,reference)")
-        cr.execute("CREATE INDEX IF NOT EXISTS jb_fel_source_idx ON jb_fel_log(source)")
+        cr.execute("CREATE INDEX IF NOT EXISTS jb_fel_source_only_idx ON jb_fel_log(source)")
         # Refresh only pre-R8 signatures, in bounded batches on upgrade.
         last = 0
         while True:
@@ -399,11 +432,14 @@ class Operation(models.Model):
         cr.execute("""CREATE TABLE IF NOT EXISTS jb_fel_cutover AS
             SELECT (SELECT coalesce(max(id),0) FROM account_move) AS last_move,
                    (SELECT coalesce(max(id),0) FROM pos_session) AS last_session""")
+        cr.execute("""ALTER TABLE jb_fel_log ADD COLUMN IF NOT EXISTS signed_annul text,
+                    ADD COLUMN IF NOT EXISTS reply_annul text, ADD COLUMN IF NOT EXISTS diagnostic text,
+                    ADD COLUMN IF NOT EXISTS actor integer""")
         cr.execute("""CREATE OR REPLACE VIEW jb_fel_operation AS
             SELECT l.id,l.created,l.company_id,l.journal_id,l.test,l.kind,l.reference,
                    l.source,l.request_key,l.auth,m.id AS move_id,
                    CASE WHEN l.auth IS NULL THEN 'Por verificar'
-                        WHEN m.id IS NULL THEN 'Sin vincular' ELSE 'Vinculada' END AS status
+                        WHEN m.id IS NULL THEN 'Sin vincular' ELSE 'Vinculada' END AS status, l.diagnostic,l.actor,l.finished
             FROM jb_fel_log l LEFT JOIN account_move m ON
               (l.kind='Emisión' AND m.jb_request=l.request_key) OR
               (l.kind='Anulación' AND m.jb_annul_request=l.request_key)""")

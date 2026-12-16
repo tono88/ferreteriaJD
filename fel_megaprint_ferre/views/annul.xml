@@ -9,6 +9,11 @@
       <field name="inherit_id" ref="account.view_move_form"/>
       <field name="arch" type="xml">
         <xpath expr="//form/header" position="inside">
+          <button name="action_post_without_fel" string="Contabilizar sin recertificar FEL"
+                  type="object" groups="account.group_account_manager" class="btn-secondary"
+                  invisible="state != 'draft' or move_type not in ['out_invoice','out_refund'] or not firma_fel or fel_annulled or jb_annul_request"
+                  confirm="Confirme que verificó el DTE vigente y sin anulación en el portal. Se consultará el XML y se contabilizará el borrador sin volver a emitir."/>
+          <field name="jb_annul_request" invisible="1"/>
           <button name="action_annul_fel_megaprint"
                   string="Anular FEL (Megaprint)"
                   type="object"

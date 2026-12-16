@@ -18,6 +18,9 @@
                 <field name="source" optional="hide"/>
                 <field name="request_key"/>
                 <field name="status"/>
+                <field name="diagnostic" optional="show"/>
+                <field name="actor" optional="hide"/>
+                <field name="finished" optional="hide"/>
                 <field name="auth"/>
                 <field name="move_id"/>
                 <button name="action_verify" string="Solo consultar" type="object"

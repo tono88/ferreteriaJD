@@ -293,6 +293,12 @@ def execute(log, client, key, xml, annul=False, query_only=False, *, previous=_U
                                 xml_dte=signed)
             check_reply(reply,"anularDocumentoXML")
             result = str(uuid.UUID(value(reply, "uuid"))).upper()
+            # Keep the signed request and a sanitized response for audit.
+            for node in reply.iter():
+                if isinstance(node.tag, str) and etree.QName(node).localname.lower() in (
+                        "token", "usuario", "apikey", "clave", "authorization", "password"):
+                    node.clear()
+            log.annul_files = (signed, etree.tostring(reply, encoding="unicode"))
         else:
             reply = client.call("registrarDocumentoUuid", "RegistraDocumentoRequest", key,
                                 xml_dte=signed)
