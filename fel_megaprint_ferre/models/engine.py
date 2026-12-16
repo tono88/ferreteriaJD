@@ -4,7 +4,7 @@ import os
 from contextlib import contextmanager
 from threading import Lock
 import logging
-from time import monotonic
+from time import monotonic, sleep
 import re
 import json
 import uuid
@@ -15,6 +15,10 @@ import requests
 
 class Hold(Exception):
     """Stop processing. Never interpret an ambiguous answer as permission to issue."""
+
+
+class PendingXML(Hold):
+    """Only a successful lookup with no available XML may be polled."""
 
 
 def check_environment(db, test, live_db):
@@ -226,7 +230,7 @@ class Client:
         start = monotonic()
         response = self.http.post(host + endpoint, headers=self.headers.copy(),
                                  data=etree.tostring(body, encoding="UTF-8", xml_declaration=True),
-                                 timeout=(4, 20), allow_redirects=False)
+                                 timeout=getattr(self, "_poll_timeout", (4, 20)), allow_redirects=False)
         if self.test:
             logging.getLogger(__name__).info("FEL QA %s %.0f ms", endpoint, 1000 * (monotonic() - start))
         if not 200 <= response.status_code < 300:
@@ -238,7 +242,34 @@ class Client:
             check_reply(root,endpoint,[self.headers.get("Authorization","").removeprefix("Bearer ")])
         return root
 
-    def recover(self, key):
+    def recover(self, key, *, initial=False):
+        # The caller already reserved the request or acquired the query throttle.
+        # No new token, signature, registration, or annulment inside this loop.
+        logger = logging.getLogger(__name__)
+        start = monotonic()
+        delays = (0, 0.35, 0.85) if initial else (0,)
+        for attempt, delay in enumerate(delays, 1):
+            if delay:
+                remaining = 4.0 - (monotonic() - start) - delay
+                if remaining < 0.5:
+                    break
+                sleep(delay)
+                self._poll_timeout = (min(0.8, remaining / 2), min(1.6, remaining / 2))
+            try:
+                xml = self._lookup_xml(key)
+            except PendingXML:
+                logger.info("FEL solicitud=%s consulta=%d sin_xml ms=%.0f",
+                            key, attempt, 1000 * (monotonic() - start))
+            else:
+                logger.info("FEL solicitud=%s consulta=%d xml_recibido ms=%.0f",
+                            key, attempt, 1000 * (monotonic() - start))
+                return xml
+            finally:
+                if delay:
+                    del self._poll_timeout
+        raise PendingXML("XML pendiente. Espere 15 segundos y consulte la misma operación en Seguimiento MegaPrint.")
+
+    def _lookup_xml(self, key):
         result = self.call("verificarDocumento", "VerificaDocumentoRequest", key)
         check_reply(result,"verificarDocumento")
         xml = value(result, "xml_dte")
@@ -246,7 +277,7 @@ class Client:
         if not xml and uid:
             xml = self.download(uid)
         if not xml:
-            raise Hold("Sin XML confirmado. Solo se permiten consultas.")
+            raise PendingXML("Sin XML confirmado. Solo se permiten consultas.")
         return checked_xml(xml, uid)
 
     def download(self, uid):
@@ -303,7 +334,10 @@ def execute(log, client, key, xml, annul=False, query_only=False, *, previous=_U
             reply = client.call("registrarDocumentoUuid", "RegistraDocumentoRequest", key,
                                 xml_dte=signed)
             check_reply(reply,"registrarDocumentoUuid")
-            result = checked_xml(value(reply, "xml_dte") or client.recover(key),
+            if not value(reply, "xml_dte"):
+                logging.getLogger(__name__).info("FEL solicitud=%s registro_sin_xml uuid_presente=%s",
+                                                 key, bool(value(reply, "uuid")))
+            result = checked_xml(value(reply, "xml_dte") or client.recover(key, initial=True),
                                  value(reply, "uuid"))
     uid = result if annul else validate(result, digest)
     log.finish(key, uid, result)

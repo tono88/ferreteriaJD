@@ -349,6 +349,22 @@ class Move(models.Model):
             move._fel_store_certified_xml(move, xml, apply_na=True)
         return True
 
+    def action_jb_open_annul(self):
+        self.ensure_one()
+        self.check_access("write")
+        if not self.env.user.has_group("account.group_account_manager"):
+            raise UserError("Se requiere un responsable de contabilidad.")
+        if self.state != "posted" or self.fel_annulled or not self.firma_fel:
+            raise UserError("Verifique el estado de la factura antes de anular.")
+        wizard = self.env["jb.fel.annul.wizard"].create({
+            "move_id": self.id, "authorization": self.firma_fel,
+            "reason": (self.motivo_fel or "").strip() if self.move_type == "out_invoice" else False,
+        })
+        return {"type": "ir.actions.act_window", "name": "Anular FEL en MegaPrint",
+                "res_model": wizard._name, "res_id": wizard.id, "view_mode": "form",
+                "views": [(self.env.ref("fel_megaprint_ferre.jb_annul_form").id, "form")],
+                "target": "new"}
+
     def action_annul_fel_megaprint(self):
         self.ensure_one()
         self.check_access("write")

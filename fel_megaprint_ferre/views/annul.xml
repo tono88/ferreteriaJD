@@ -1,6 +1,24 @@
 <?xml version="1.0" encoding="utf-8"?>
 <odoo>
   <data>
+    <record id="jb_annul_form" model="ir.ui.view">
+      <field name="name">jb.fel.annul.wizard.form</field>
+      <field name="model">jb.fel.annul.wizard</field>
+      <field name="arch" type="xml">
+        <form string="Anular FEL">
+          <group>
+            <field name="move_id" string="Factura" options="{'no_open': True}"/>
+            <field name="authorization" string="Autorización FEL"/>
+            <field name="reason" required="1" placeholder="Explique por qué se anula este documento"/>
+          </group>
+          <footer>
+            <button name="action_confirm" type="object" string="Anular en MegaPrint" class="btn-danger"
+                    confirm="¿Enviar la anulación a MegaPrint y cancelar esta factura en Odoo?"/>
+            <button string="Volver" special="cancel" class="btn-secondary"/>
+          </footer>
+        </form>
+      </field>
+    </record>
 
     <!-- Botón: Anular FEL (Megaprint) -->
     <record id="view_move_form_annul_megaprint" model="ir.ui.view">
@@ -14,11 +32,11 @@
                   invisible="state != 'draft' or move_type not in ['out_invoice','out_refund'] or not firma_fel or fel_annulled or jb_annul_request"
                   confirm="Confirme que verificó el DTE vigente y sin anulación en el portal. Se consultará el XML y se contabilizará el borrador sin volver a emitir."/>
           <field name="jb_annul_request" invisible="1"/>
-          <button name="action_annul_fel_megaprint"
+          <button name="action_jb_open_annul"
                   string="Anular FEL (Megaprint)"
                   type="object"
                   groups="account.group_account_manager" class="btn-secondary"
-                  invisible="state != 'posted' or not firma_fel or fel_annulled" confirm="¿Anular el DTE en MegaPrint y cancelar la factura?"/>
+                  invisible="state != 'posted' or not firma_fel or fel_annulled"/>
         </xpath>
       </field>
     </record>
