@@ -9,6 +9,7 @@ from psycopg2 import IntegrityError
 from odoo import fields, models
 from odoo.exceptions import UserError
 
+from .engine import credit_origin, diagnostic_label
 from .clean import _sanitize_dte_xml
 from .engine import transaction_http, Client, Hold, execute, identity, validate, sale_keys, fingerprint, check_environment
 
@@ -29,6 +30,7 @@ class Journal:
     def __init__(self, env, company, test, kind, source, reference, journal):
         self.registry = env.registry
         self.actor = env.uid
+        self.nc_origin = None
         self.amount = self.basket = self.approval = None
         self.meta = (company, test, kind, source, reference, journal)
 
@@ -53,14 +55,19 @@ class Journal:
     def check_similar(self, key, xml, keys=None):
         company, test, kind, source, ref, journal = self.meta
         self.amount, self.basket, target, consumer = keys or sale_keys(xml, with_consumer=True)
+        self.nc_origin = credit_origin(xml) if self.amount.startswith("NCRE/") else None
         now = datetime.utcnow()
         with self.registry.cursor() as cr:
             cr.execute("""SELECT l.reference FROM jb_fel_log l
                 WHERE l.company_id=%s AND l.test=%s AND l.kind=%s AND l.request_key<>%s
-                  AND (l.amount_key=%s OR l.amount_key IS NULL)
+                  AND (((l.amount_key=%s OR l.amount_key IS NULL)
+                          AND (l.nc_origin IS NULL OR l.nc_origin=%s))
+                       OR l.nc_origin=%s)
                   AND NOT EXISTS (SELECT 1 FROM account_move m WHERE m.jb_request=l.request_key)
-                LIMIT 1""", (company, test, kind, key, self.amount))
+                LIMIT 1""", (company, test, kind, key, self.amount, self.nc_origin, self.nc_origin))
             match = cr.fetchone()
+            if match and self.nc_origin:
+                raise Hold("Nota pendiente o sin origen verificado (%s). Revise Seguimiento MegaPrint antes de aplicar el descuento." % match[0])
             if match:
                 raise Hold("Hay una emisión pendiente (%s). Conciliar el original en Seguimiento MegaPrint." % match[0])
             # Only skip heuristic matching. Origin, amount lock, pending
@@ -79,11 +86,11 @@ class Journal:
                         AND a.source='anular/' || l.auth AND a.reference=a.source
                         AND a.auth IS NOT NULL AND a.auth<>'' AND a.result=a.auth
                         AND a.finished IS NOT NULL AND length(a.reply_annul)>0)
-                  AND l.basket=%s AND (coalesce(l.finished,l.created)>=%s
+                  AND (l.nc_origin IS NULL OR l.nc_origin=%s) AND l.basket=%s AND (coalesce(l.finished,l.created)>=%s
                     OR EXISTS (SELECT 1 FROM jb_fel_review r WHERE r.previous_key=l.request_key
                                AND r.target_key=%s AND r.consumed_at IS NULL))
                 ORDER BY l.id DESC LIMIT 1""",
-                       (company, test, kind, key, self.basket, now - timedelta(hours=24), key))
+                       (company, test, kind, key, self.nc_origin, self.basket, now - timedelta(hours=24), key))
             previous = cr.fetchone()
             if not previous:
                 return
@@ -115,9 +122,9 @@ class Journal:
                     if cr.rowcount != 1:
                         raise Hold("Autorización agotada o vencida.")
                 cr.execute("""INSERT INTO jb_fel_log
-                    (request_key,digest,company_id,test,kind,source,reference,journal_id,amount_key,basket,actor)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                           (key, digest) + self.meta + (self.amount, self.basket, self.actor))
+                    (request_key,digest,company_id,test,kind,source,reference,journal_id,amount_key,basket,actor,nc_origin)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                           (key, digest) + self.meta + (self.amount, self.basket, self.actor, self.nc_origin))
         except IntegrityError:
             raise Hold("Ya existe una operación para esta referencia. Conciliar.") from None
 
@@ -125,8 +132,8 @@ class Journal:
         # Only local status codes, never payloads or exception strings.
         try:
             with self.registry.cursor() as cr:
-                cr.execute("UPDATE jb_fel_log SET diagnostic=%s WHERE request_key=%s AND auth IS NULL",
-                           (message, key))
+                cr.execute("UPDATE jb_fel_log SET diagnostic=%s,first_diagnostic=COALESCE(first_diagnostic,%s) WHERE request_key=%s AND auth IS NULL",
+                           (message, message, key))
         except Exception:
             _logger.warning("FEL: diagnóstico no disponible para %s", key)
 
@@ -274,6 +281,14 @@ class Move(models.Model):
             if not annul and not previous:
                 keys = sale_keys(xml, with_consumer=True)
                 amount = keys[0]
+                if amount.startswith("NCRE/"):
+                    origin = credit_origin(xml)
+                    original = self._ferreteria_fel_original_move()
+                    if not original or original.company_id != self.company_id or (original.firma_fel or "").strip().upper() != origin:
+                        raise Hold("La referencia FEL no coincide con la factura original.")
+                    if self.reversed_entry_id and self.reversed_entry_id != original:
+                        raise Hold("La reversión y el origen FEL apuntan a facturas distintas.")
+                    amount = "NCRE/" + origin
                 guard = "jb-content/%s/%s/%s" % (self.company_id.id, test, amount)
                 self.env.cr.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0))", (guard,))
                 if not self.env.cr.fetchone()[0]:
@@ -302,7 +317,11 @@ class Move(models.Model):
         except (Hold, requests.RequestException, ValueError, etree.XMLSyntaxError) as exc:
             _logger.info("FEL detenida solicitud=%s uid=%s diario=%s causa=%s", key, self.env.uid,
                          self.journal_id.id, type(exc).__name__)
-            log.diagnostic(key, "Consultar antes de reintentar · " + type(exc).__name__)
+            log.diagnostic(key, diagnostic_label(exc))
+            if not annul and self.move_type == "out_refund":
+                msg = str(exc) if isinstance(exc, Hold) else diagnostic_label(exc)
+                raise UserError("Nota de crédito · %s · Solicitud %s. Conserve este borrador. "
+                                "Revise el intento original en Seguimiento MegaPrint antes de reintentar." % (msg, key)) from None
             if annul:
                 raise UserError("Anulación no confirmada. Verifique el DTE con MegaPrint. No repita la anulación. " + key) from None
             msg = str(exc) if isinstance(exc, Hold) else "Respuesta no confirmada."
@@ -425,6 +444,7 @@ class Operation(models.Model):
     request_key = fields.Char(string="Solicitud")
     auth = fields.Char(string="Autorización")
     status = fields.Char(string="Estado")
+    first_diagnostic = fields.Char(string="Primer diagnóstico disponible")
     diagnostic = fields.Char(string="Último diagnóstico")
     actor = fields.Many2one("res.users", string="Operador")
     finished = fields.Datetime(string="Confirmación")
@@ -469,12 +489,14 @@ class Operation(models.Model):
         install_snapshot(cr, initial)
         cr.execute("""ALTER TABLE jb_fel_log ADD COLUMN IF NOT EXISTS signed_annul text,
                     ADD COLUMN IF NOT EXISTS reply_annul text, ADD COLUMN IF NOT EXISTS diagnostic text,
+                    ADD COLUMN IF NOT EXISTS nc_origin text, ADD COLUMN IF NOT EXISTS first_diagnostic text,
                     ADD COLUMN IF NOT EXISTS actor integer""")
+        cr.execute("CREATE INDEX IF NOT EXISTS jb_fel_nc_idx ON jb_fel_log(company_id,test,nc_origin) WHERE nc_origin IS NOT NULL")
         cr.execute("""CREATE OR REPLACE VIEW jb_fel_operation AS
             SELECT l.id,l.created,l.company_id,l.journal_id,l.test,l.kind,l.reference,
                    l.source,l.request_key,l.auth,m.id AS move_id,
                    CASE WHEN l.auth IS NULL THEN 'Por verificar'
-                        WHEN m.id IS NULL THEN 'Sin vincular' ELSE 'Vinculada' END AS status, l.diagnostic,l.actor,l.finished
+                        WHEN m.id IS NULL THEN 'Sin vincular' ELSE 'Vinculada' END AS status, l.diagnostic,l.actor,l.finished,l.first_diagnostic
             FROM jb_fel_log l LEFT JOIN account_move m ON
               (l.kind='Emisión' AND m.jb_request=l.request_key) OR
               (l.kind='Anulación' AND m.jb_annul_request=l.request_key)""")
@@ -497,6 +519,7 @@ class Operation(models.Model):
             result = client(self.journal_id, self.test).recover(key)
             log.finish(key, validate(result, digest), result)
         except (Hold, requests.RequestException, ValueError, etree.XMLSyntaxError) as exc:
+            log.diagnostic(key, diagnostic_label(exc))
             raise UserError("Consulta sin confirmar. No se reenvió. %s" %
                             (str(exc) if isinstance(exc, Hold) else key)) from None
         return {"type": "ir.actions.client", "tag": "reload"}

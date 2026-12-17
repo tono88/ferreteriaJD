@@ -18,7 +18,7 @@ if __name__ == "__main__":
     sys.addaudithook(offline)
 models = Path(__file__).resolve().parents[1] / "models"
 sys.path.insert(0, str(models))
-from engine import Hold, sale_keys, fingerprint
+from engine import credit_origin, Hold, sale_keys, fingerprint
 
 # Run the actual Journal class without loading any ORM dependencies.
 source = ast.parse((models / "operations.py").read_text("utf8"))
@@ -40,7 +40,7 @@ class TestR8(unittest.TestCase):
         self.addCleanup(self.db.close)
         self.db.executescript("""
             CREATE TABLE jb_fel_log(id INTEGER PRIMARY KEY,company_id,test,kind,reference,request_key,
-                amount_key,basket,created,finished,source,journal_id,digest,result,auth,reply_annul);
+                amount_key,basket,created,finished,source,journal_id,digest,result,auth,reply_annul,nc_origin,diagnostic,first_diagnostic);
             CREATE TABLE account_move(jb_request,company_id,state,fel_annulled,firma_fel,jb_annul_request);
             CREATE TABLE jb_fel_review(id INTEGER PRIMARY KEY,previous_key,target_key,signature,
                 journal_id,reference,company_id,original,amount_key,created,test,requested_by,
@@ -49,7 +49,7 @@ class TestR8(unittest.TestCase):
         """)
         self.original = doc([("Tornillo",14)])
         amount, basket, _ = sale_keys(self.original)
-        self.db.execute("INSERT INTO jb_fel_log VALUES(1,1,1,'Emisión','ticket/A','first',?,?,?,NULL,'pos/A',20,'digest','cert','UUID1',NULL)",
+        self.db.execute("INSERT INTO jb_fel_log VALUES(1,1,1,'Emisión','ticket/A','first',?,?,?,NULL,'pos/A',20,'digest','cert','UUID1',NULL,NULL,NULL,NULL)",
                         (amount, basket, (datetime.utcnow()-timedelta(minutes=16)).isoformat(" ")))
         self.db.commit()
         self.log = Journal(SimpleNamespace(registry=self,uid=42),1,True,"Emisión","pos/B","ticket/B",20)

@@ -144,6 +144,38 @@ def validate(xml, digest):
     return uid
 
 
+def credit_origin(xml):
+    data = one(parse(xml), "DatosEmision")
+    ref = one(data, "ReferenciasNota") if data is not None else None
+    raw = ref.get("NumeroAutorizacionDocumentoOrigen", "") if ref is not None else ""
+    try:
+        key = uuid.UUID(raw.strip())
+        if not key.int:
+            raise ValueError
+        return str(key).upper()
+    except ValueError:
+        raise Hold("Nota de crédito sin UUID válido de la factura original. Revise el vínculo FEL.") from None
+
+
+def diagnostic_label(exc):
+    # Store only allowlisted labels, never raw provider text or customer data.
+    if isinstance(exc, requests.Timeout):
+        return "Tiempo de espera agotado"
+    if isinstance(exc, requests.RequestException):
+        return "Conexión sin confirmar"
+    if isinstance(exc, PendingXML):
+        return "XML pendiente"
+    if not isinstance(exc, Hold):
+        return "Respuesta inválida"
+    if getattr(exc, "fel_label", None):
+        return exc.fel_label
+    if str(exc).startswith("Cambió el documento"):
+        return "El XML cambió tras el intento original"
+    if re.fullmatch(r"HTTP [0-9]{3}\.", str(exc)):
+        return str(exc)
+    return "Validación FEL sin confirmar"
+
+
 def check_reply(root, operation, secrets=()):
     # The outer status refers to the call. estado_documento has its own status.
     status = root.xpath("./*[local-name()='tipo_respuesta']")
@@ -166,7 +198,18 @@ def check_reply(root, operation, secrets=()):
         (codes if tag.startswith("cod") else details).append(text[:350])
     if codes or details or (status and (status[0].text or "").strip()!="0"):
         msg=" · ".join((codes[:1]+details[:2])) or "Sin confirmación"
-        raise Hold(operation+" · "+msg)
+        error = Hold(operation+" · "+msg)
+        phase = {"registrarDocumentoUuid":"Registro", "retornarXML":"Consulta XML",
+                 "verificarDocumento":"Verificación", "solicitaFirma":"Firma"}.get(operation, "MegaPrint")
+        code = codes[0] if codes and re.fullmatch(r"[0-9]{1,6}", codes[0]) else "sin código"
+        terms = " ".join(details).lower()
+        category = next((label for word, label in (
+            ("receptor", "receptor"), ("consumidor final", "consumidor final"),
+            ("fecha", "fecha"), ("origen", "documento origen"), ("impuesto", "impuesto"),
+            ("total", "total"), ("uuid", "UUID"), ("firma", "firma")
+        ) if word in terms), "respuesta del certificador")
+        error.fel_label = " · ".join((phase, code, category))
+        raise error
 
 
 def checked_xml(xml, uid):

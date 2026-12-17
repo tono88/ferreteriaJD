@@ -18,6 +18,7 @@
                 <field name="source" optional="hide"/>
                 <field name="request_key"/>
                 <field name="status"/>
+                <field name="first_diagnostic" optional="show"/>
                 <field name="diagnostic" optional="show"/>
                 <field name="actor" optional="hide"/>
                 <field name="finished" optional="hide"/>
