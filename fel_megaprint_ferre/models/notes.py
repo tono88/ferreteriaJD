@@ -7,6 +7,8 @@ from lxml import etree
 
 from odoo import _, fields, models
 from odoo.exceptions import UserError
+from .credit_source import apply_original
+from .engine import Hold
 DTE_ANNUL_NS = "http://www.sat.gob.gt/dte/fel/0.1.0"
 
 
@@ -31,7 +33,23 @@ class AccountMove(models.Model):
                 raise UserError(_("Indique un motivo real para la nota de crédito FEL."))
             if not move.factura_original_id:
                 move.factura_original_id = original
-        return super().dte_documento()
+        tree = super().dte_documento()
+        if self.move_type != "out_refund" or self.company_id.certificador_fel not in (False, "", "megaprint"):
+            return tree
+        if (original.company_id != self.company_id or original.state != "posted"
+                or original.move_type != "out_invoice" or original.fel_annulled
+                or (self.reversed_entry_id and self.reversed_entry_id != original)
+                or original.partner_id != self.partner_id):
+            raise UserError(_("Revise empresa, cliente, estado y vínculo con la factura original."))
+        source = original.with_context(bin_size=False, bin_size_documento_xml_fel=False,
+                                       bin_size_resultado_xml_fel=False)
+        try:
+            return apply_original(tree, (source.documento_xml_fel, source.resultado_xml_fel),
+                                  source.firma_fel, source.serie_fel, source.numero_fel)
+        except Hold as exc:
+            raise UserError(_("Nota de crédito detenida antes de enviar. %s") % str(exc)) from None
+        except (TypeError, ValueError, etree.XMLSyntaxError):
+            raise UserError(_("Verifique el XML certificado de la factura original.")) from None
 
     def _ferreteria_fel_original_xml_root(self):
         self.ensure_one()
