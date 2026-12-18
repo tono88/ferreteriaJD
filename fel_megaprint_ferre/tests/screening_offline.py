@@ -44,7 +44,7 @@ class TestR8(unittest.TestCase):
             CREATE TABLE account_move(jb_request,company_id,state,fel_annulled,firma_fel,jb_annul_request);
             CREATE TABLE jb_fel_review(id INTEGER PRIMARY KEY,previous_key,target_key,signature,
                 journal_id,reference,company_id,original,amount_key,created,test,requested_by,
-                approved_at,consumed_at,UNIQUE(previous_key,target_key,signature,journal_id,reference));
+                approved_at,consumed_at,pending_nc,UNIQUE(previous_key,target_key,signature,journal_id,reference));
             INSERT INTO account_move VALUES ('first',1,'posted',0,'UUID1',NULL);
         """)
         self.original = doc([("Tornillo",14)])

@@ -11,6 +11,7 @@ from odoo.exceptions import UserError
 
 from .engine import credit_origin, diagnostic_label
 from .clean import _sanitize_dte_xml
+from .pending_credit import PendingCreditApproval, SPECIAL_GROUP, eligible_pending
 from .engine import transaction_http, Client, Hold, execute, identity, validate, sale_keys, fingerprint, check_environment
 
 _logger = logging.getLogger(__name__)
@@ -29,6 +30,8 @@ class Journal:
     """No FK to uncommitted orders. Each registry cursor commits on clean exit."""
     def __init__(self, env, company, test, kind, source, reference, journal):
         self.registry = env.registry
+        self.env = env
+        self.pending_approval = None
         self.actor = env.uid
         self.nc_origin = None
         self.amount = self.basket = self.approval = None
@@ -57,63 +60,120 @@ class Journal:
         self.amount, self.basket, target, consumer = keys or sale_keys(xml, with_consumer=True)
         self.nc_origin = credit_origin(xml) if self.amount.startswith("NCRE/") else None
         now = datetime.utcnow()
+        pending_review = linked = None
         with self.registry.cursor() as cr:
-            cr.execute("""SELECT l.reference FROM jb_fel_log l
+            cr.execute("""SELECT l.reference,l.request_key FROM jb_fel_log l
                 WHERE l.company_id=%s AND l.test=%s AND l.kind=%s AND l.request_key<>%s
                   AND (((l.amount_key=%s OR l.amount_key IS NULL)
                           AND (l.nc_origin IS NULL OR l.nc_origin=%s))
                        OR l.nc_origin=%s)
                   AND NOT EXISTS (SELECT 1 FROM account_move m WHERE m.jb_request=l.request_key)
-                LIMIT 1""", (company, test, kind, key, self.amount, self.nc_origin, self.nc_origin))
-            match = cr.fetchone()
-            if match and self.nc_origin:
-                raise Hold("Nota pendiente o sin origen verificado (%s). Revise Seguimiento MegaPrint antes de aplicar el descuento." % match[0])
-            if match:
-                raise Hold("Hay una emisión pendiente (%s). Conciliar el original en Seguimiento MegaPrint." % match[0])
-            # Only skip heuristic matching. Origin, amount lock, pending
-            # operations and the unique dispatch reservation still apply.
-            if consumer:
+                ORDER BY l.id LIMIT 2""", (company, test, kind, key, self.amount, self.nc_origin, self.nc_origin))
+            matches = cr.fetchall()
+            if self.nc_origin:
+                cr.execute("""SELECT 1 FROM jb_fel_review r JOIN jb_fel_log l ON l.request_key=r.previous_key
+                    WHERE r.target_key=%s AND r.pending_nc IS TRUE AND r.consumed_at IS NULL
+                    AND (l.auth IS NOT NULL OR l.result IS NOT NULL) LIMIT 1""", (key,))
+                if cr.fetchone():
+                    raise Hold("El intento anterior ya tiene respuesta fiscal. Conciliar antes de certificar.")
+            if matches and self.nc_origin:
+                prior = matches[0]
+                # Unknown origins, multiple pending attempts, or known authorizations are not overridable.
+                if (len(matches) != 1 or source != ref or not ref.startswith("move/")
+                        or not ref[5:].isdigit()
+                        or not eligible_pending(cr, company, test, journal, prior[1], self.nc_origin, self.amount)):
+                    raise Hold("Nota pendiente o sin origen verificado (%s). Revise Seguimiento MegaPrint antes de aplicar el descuento." % prior[0])
+                digest = fingerprint(xml)
+                args = (prior[1], key, digest, journal, ref)
+                cr.execute("""INSERT INTO jb_fel_review
+                    (previous_key,target_key,signature,journal_id,reference,company_id,original,amount_key,
+                     created,test,requested_by,pending_nc,nc_origin,target_move_id)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,TRUE,%s,%s)
+                    ON CONFLICT DO NOTHING""",
+                    args + (company, prior[0], self.amount, now, test, self.actor, self.nc_origin, int(ref[5:])))
+                cr.execute("""SELECT id,approved_by,approved_at FROM jb_fel_review
+                    WHERE previous_key=%s AND target_key=%s AND signature=%s AND journal_id=%s
+                    AND reference=%s AND pending_nc IS TRUE AND consumed_at IS NULL""", args)
+                review = cr.fetchone()
+                if not review:
+                    raise Hold("Ya se utilizó la autorización de esta nota. Conciliar la solicitud.")
+                if (review[1] == self.actor and review[2] and review[2] >= now-timedelta(minutes=5)
+                        and self.env.user.has_group(SPECIAL_GROUP)):
+                    self.pending_approval = (review[0], prior[1])
+                else:
+                    # The row must commit before we return a popup to the browser.
+                    pending_review = review[0]
+            elif matches:
+                raise Hold("Hay una emisión pendiente (%s). Conciliar el original en Seguimiento MegaPrint." % matches[0][0])
+            else:
+                pending_review = None
+            if matches and self.nc_origin and self.pending_approval:
+                pending_review = None
+            if pending_review:
+                pass
+            elif consumer:
                 return
-            cr.execute("""SELECT l.request_key,l.reference FROM jb_fel_log l
-                JOIN account_move m ON m.jb_request=l.request_key
-                WHERE l.company_id=%s AND l.test=%s AND l.kind=%s AND l.request_key<>%s
-                  AND NOT EXISTS (
-                      SELECT 1 FROM jb_fel_log a
-                      WHERE m.state='cancel' AND m.fel_annulled IS TRUE
-                        AND m.company_id=l.company_id AND upper(m.firma_fel)=l.auth
-                        AND a.request_key=m.jb_annul_request AND a.kind='Anulación'
-                        AND a.company_id=l.company_id AND a.test=l.test
-                        AND a.source='anular/' || l.auth AND a.reference=a.source
-                        AND a.auth IS NOT NULL AND a.auth<>'' AND a.result=a.auth
-                        AND a.finished IS NOT NULL AND length(a.reply_annul)>0)
-                  AND (l.nc_origin IS NULL OR l.nc_origin=%s) AND l.basket=%s AND (coalesce(l.finished,l.created)>=%s
-                    OR EXISTS (SELECT 1 FROM jb_fel_review r WHERE r.previous_key=l.request_key
-                               AND r.target_key=%s AND r.consumed_at IS NULL))
-                ORDER BY l.id DESC LIMIT 1""",
-                       (company, test, kind, key, self.nc_origin, self.basket, now - timedelta(hours=24), key))
-            previous = cr.fetchone()
-            if not previous:
-                return
-            args = (previous[0], key, target, journal, ref)
-            cr.execute("""INSERT INTO jb_fel_review
-                (previous_key,target_key,signature,journal_id,reference,company_id,original,amount_key,created,test,requested_by)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
-                       args + (company, previous[1], self.amount, now, test, self.actor))
-            cr.execute("""SELECT id FROM jb_fel_review WHERE previous_key=%s AND target_key=%s
-                AND signature=%s AND journal_id=%s AND reference=%s
-                AND approved_at>=%s AND consumed_at IS NULL""", args + (now - timedelta(minutes=5),))
-            approved = cr.fetchone()
-            if approved:
-                self.approval = approved[0]
-                return
-        # Raise outside the autonomous transaction so the review persists.
-        raise Hold("Venta similar a %s. Si es otra compra, solicite revisión contable en Coincidencias MegaPrint." % previous[1])
+            else:
+                linked = self._check_linked(cr, key, target, now)
+        if pending_review:
+            raise PendingCreditApproval(pending_review, prior[0])
+        if linked:
+            raise Hold("Venta similar a %s. Si es otra compra, solicite revisión contable en Coincidencias MegaPrint." % linked)
+    
+    def _check_linked(self, cr, key, target, now):
+        company, test, kind, source, ref, journal = self.meta
+        # Keep the ordinary matching rule intact.
+        cr.execute("""SELECT l.request_key,l.reference FROM jb_fel_log l
+            JOIN account_move m ON m.jb_request=l.request_key
+            WHERE l.company_id=%s AND l.test=%s AND l.kind=%s AND l.request_key<>%s
+              AND NOT EXISTS (
+                  SELECT 1 FROM jb_fel_log a
+                  WHERE m.state='cancel' AND m.fel_annulled IS TRUE
+                    AND m.company_id=l.company_id AND upper(m.firma_fel)=l.auth
+                    AND a.request_key=m.jb_annul_request AND a.kind='Anulación'
+                    AND a.company_id=l.company_id AND a.test=l.test
+                    AND a.source='anular/' || l.auth AND a.reference=a.source
+                    AND a.auth IS NOT NULL AND a.auth<>'' AND a.result=a.auth
+                    AND a.finished IS NOT NULL AND length(a.reply_annul)>0)
+              AND (l.nc_origin IS NULL OR l.nc_origin=%s) AND l.basket=%s AND (coalesce(l.finished,l.created)>=%s
+                OR EXISTS (SELECT 1 FROM jb_fel_review r WHERE r.previous_key=l.request_key
+                           AND r.target_key=%s AND r.consumed_at IS NULL))
+            ORDER BY l.id DESC LIMIT 1""",
+                   (company, test, kind, key, self.nc_origin, self.basket, now - timedelta(hours=24), key))
+        previous = cr.fetchone()
+        if not previous:
+            return
+        args = (previous[0], key, target, journal, ref)
+        cr.execute("""INSERT INTO jb_fel_review
+            (previous_key,target_key,signature,journal_id,reference,company_id,original,amount_key,created,test,requested_by)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                   args + (company, previous[1], self.amount, now, test, self.actor))
+        cr.execute("""SELECT id FROM jb_fel_review WHERE previous_key=%s AND target_key=%s
+            AND signature=%s AND journal_id=%s AND reference=%s
+            AND approved_at>=%s AND consumed_at IS NULL AND pending_nc IS NOT TRUE""", args + (now - timedelta(minutes=5),))
+        approved = cr.fetchone()
+        if approved:
+            self.approval = approved[0]
+            return
+        return previous[1]
 
     def reserve(self, key, digest):
         if self.meta[2] == "Emisión" and not self.basket:
             raise Hold("Falta verificar coincidencias.")
         try:
             with self.registry.cursor() as cr:
+                if self.pending_approval:
+                    review_id, prior = self.pending_approval
+                    company, test, kind, source, ref, journal = self.meta
+                    if not self.env.user.has_group(SPECIAL_GROUP) or not eligible_pending(
+                            cr, company, test, journal, prior, self.nc_origin, self.amount, lock=True):
+                        raise Hold("La solicitud anterior cambió. No se emitió la nota.")
+                    cr.execute("""UPDATE jb_fel_review SET consumed_at=%s WHERE id=%s AND previous_key=%s
+                        AND target_key=%s AND signature=%s AND pending_nc IS TRUE AND approved_by=%s
+                        AND consumed_at IS NULL AND approved_at>=%s""",
+                        (datetime.utcnow(), review_id, prior, key, digest, self.actor, datetime.utcnow()-timedelta(minutes=5)))
+                    if cr.rowcount != 1:
+                        raise Hold("Autorización agotada, vencida o documento modificado.")
                 if self.approval:
                     now = datetime.utcnow()
                     cr.execute("""UPDATE jb_fel_review SET consumed_at=%s WHERE id=%s AND target_key=%s
@@ -314,6 +374,8 @@ class Move(models.Model):
                     cr.execute("UPDATE jb_fel_log SET finished=%s WHERE request_key=%s",
                                (datetime.utcnow(), key))
             return key, result
+        except PendingCreditApproval:
+            raise
         except (Hold, requests.RequestException, ValueError, etree.XMLSyntaxError) as exc:
             _logger.info("FEL detenida solicitud=%s uid=%s diario=%s causa=%s", key, self.env.uid,
                          self.journal_id.id, type(exc).__name__)
@@ -327,6 +389,22 @@ class Move(models.Model):
             msg = str(exc) if isinstance(exc, Hold) else "Respuesta no confirmada."
             raise UserError("%s FEL %s. Conserve el pedido original. No cree otra venta ni vuelva a cobrar." %
                             (msg, key)) from None
+
+    def action_post(self):
+        if len(self) != 1 or self.move_type != "out_refund":
+            return super().action_post()
+        try:
+            with self.env.cr.savepoint():
+                return super().action_post()
+        except PendingCreditApproval as exc:
+            if not self.env.user.has_group(SPECIAL_GROUP):
+                raise UserError(str(exc)) from None
+            # The review was committed by the autonomous ledger cursor. The
+            # client opens it in a fresh transaction (Odoo may use repeatable read).
+            return {"type": "ir.actions.act_window", "name": "Advertencia FEL: posible duplicado",
+                    "res_model": "jb.fel.review", "res_id": exc.review_id,
+                    "views": [(self.env.ref("fel_megaprint_ferre.jb_pending_nc_form").id, "form")],
+                    "target": "new", "context": {"create": False, "edit": False}}
 
     def _post(self, soft=True):
         recovery = self.env.context.get("jb_recovery")
@@ -546,12 +624,17 @@ class Review(models.Model):
     approved_by = fields.Many2one("res.users", string="Responsable")
     approved_at = fields.Datetime(string="Aprobación")
     consumed_at = fields.Datetime(string="Utilizada")
+    pending_nc = fields.Boolean(string="Nota pendiente 016", readonly=True)
+    nc_origin = fields.Char(string="UUID factura de origen", readonly=True)
+    target_move_id = fields.Integer(string="ID de nueva nota", readonly=True)
     _sql_constraints = [
         ("unique_target", "unique(previous_key,target_key,signature,journal_id,reference)", "Revisión existente."),
     ]
 
     def init(self):
         self.env.cr.execute("CREATE INDEX IF NOT EXISTS jb_review_target_idx ON jb_fel_review(target_key,previous_key) WHERE consumed_at IS NULL")
+        self.env.cr.execute("""CREATE UNIQUE INDEX IF NOT EXISTS jb_nc_review_once
+            ON jb_fel_review(previous_key) WHERE pending_nc IS TRUE AND consumed_at IS NOT NULL""")
 
     def action_approve(self):
         self.ensure_one()
@@ -560,7 +643,7 @@ class Review(models.Model):
             raise UserError("Solo para responsables de contabilidad.")
         now = datetime.utcnow()
         self.env.cr.execute('''UPDATE jb_fel_review SET approved_at=%s, approved_by=%s
-            WHERE id=%s AND consumed_at IS NULL
+            WHERE id=%s AND consumed_at IS NULL AND pending_nc IS NOT TRUE
             AND NOT EXISTS (SELECT 1 FROM jb_fel_log WHERE request_key=target_key)
             AND EXISTS (SELECT 1 FROM account_move WHERE jb_request=previous_key)''',
                             (now, self.env.uid, self.id))
@@ -568,3 +651,34 @@ class Review(models.Model):
             raise UserError("Revisión utilizada o sin factura original.")
         self.invalidate_recordset(["approved_by", "approved_at"])
         return {"type": "ir.actions.client", "tag": "reload"}
+
+    def action_approve_pending_nc(self):
+        self.ensure_one()
+        self.check_access("read")
+        if not self.env.user.has_group(SPECIAL_GROUP):
+            raise UserError("Se requiere el permiso especial de excepciones FEL.")
+        move = self.env["account.move"].browse(self.target_move_id).exists()
+        if not move or not self.pending_nc or self.company_id not in self.env.companies:
+            raise UserError("Revisión no válida para la empresa.")
+        move.check_access("write")
+        if (move.state != "draft" or move.move_type != "out_refund" or move.company_id != self.company_id
+                or move.journal_id != self.journal_id or bool(move.company_id.pruebas_fel) != self.test):
+            raise UserError("La nota cambió. Vuelva a confirmar desde la nota de crédito.")
+        # Commit approval separately so the subsequent posting can see it. The prior
+        # request and exact XML fingerprint are checked again before any registration.
+        with self.env.registry.cursor() as cr:
+            if not eligible_pending(cr, self.company_id.id, self.test, self.journal_id.id,
+                                    self.previous_key, self.nc_origin, self.amount_key, lock=True):
+                raise UserError("El intento anterior ya no reúne las condiciones. Consulte su estado.")
+            cr.execute("""UPDATE jb_fel_review SET approved_at=%s,approved_by=%s
+                WHERE id=%s AND pending_nc IS TRUE AND consumed_at IS NULL
+                AND NOT EXISTS (SELECT 1 FROM jb_fel_log WHERE request_key=target_key)""",
+                (datetime.utcnow(), self.env.uid, self.id))
+            if cr.rowcount != 1:
+                raise UserError("Revisión utilizada o solicitud nueva ya registrada.")
+        action = move.action_post()
+        if isinstance(action, dict):
+            return action
+        return {"type": "ir.actions.act_window", "name": "Nota de crédito",
+                "res_model": "account.move", "res_id": move.id,
+                "views": [(False,"form")], "target": "current"}

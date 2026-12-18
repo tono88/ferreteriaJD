@@ -2,7 +2,7 @@
 
 {
     'name': 'FEL Megaprint',
-    'version': '18.0.2.8.5',
+    'version': '18.0.2.8.7',
     'category': 'Custom',
     'license': 'LGPL-3',
     'description': """ Integración con factura electrónica de Megaprint """,
@@ -12,6 +12,7 @@
     'data': [
         'views/account_view.xml',
         'views/annul.xml',
+        'security/pending_credit_group.xml',
         'security/ir.model.access.csv',
         'views/credentials_test_result_views.xml',
         'views/account_journal_views.xml',

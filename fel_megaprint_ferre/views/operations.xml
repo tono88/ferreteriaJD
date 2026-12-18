@@ -75,10 +75,47 @@
                 <field name="approved_by"/>
                 <field name="approved_at"/>
                 <field name="consumed_at"/>
+                <field name="pending_nc" optional="show"/>
+                <button name="action_approve_pending_nc" string="Aceptar riesgo y certificar" type="object"
+                        groups="fel_megaprint_ferre.group_pending_credit_override"
+                        invisible="not pending_nc or consumed_at"
+                        confirm="Existe riesgo de duplicación fiscal. El error 016 no acredita que la nota anterior no exista. ¿Revisó MegaPrint y SAT y acepta continuar únicamente con esta nota?"/>
                 <button name="action_approve" type="object" string="Autorizar otra compra"
-                        invisible="consumed_at"
+                        invisible="consumed_at or pending_nc"
                         confirm="¿Verificó dos ventas independientes y sus cobros? Autoriza solo la nueva referencia por cinco minutos. No se emitirá nada hasta que se reintente."/>
             </list>
+        </field>
+    </record>
+    <record id="jb_pending_nc_form" model="ir.ui.view">
+        <field name="name">jb.fel.review.pending.nc.form</field>
+        <field name="model">jb.fel.review</field>
+        <field name="arch" type="xml">
+            <form create="0" edit="0" delete="0">
+                <div class="alert alert-warning" role="alert">
+                    <strong>Nota de crédito pendiente de confirmar (016).</strong>
+                    <p>La solicitud anterior podría haberse certificado. El error 016 no demuestra que el documento no exista. Revise MegaPrint y SAT antes de aceptar. Si continúa, se permite una nueva solicitud únicamente para esta nota. Si después aparece un duplicado, deberá conciliarlo y anularlo mediante FEL.</p>
+                </div>
+                <group>
+                    <field name="company_id"/>
+                    <field name="original"/>
+                    <field name="previous_key"/>
+                    <field name="reference"/>
+                    <field name="target_move_id"/>
+                    <field name="journal_id"/>
+                    <field name="amount_key"/>
+                    <field name="nc_origin"/>
+                    <field name="test"/>
+                    <field name="pending_nc" invisible="1"/>
+                    <field name="consumed_at" invisible="1"/>
+                </group>
+                <footer>
+                    <button name="action_approve_pending_nc" string="Aceptar riesgo y certificar" type="object" class="btn-primary"
+                            groups="fel_megaprint_ferre.group_pending_credit_override"
+                            invisible="not pending_nc or consumed_at"
+                            confirm="¿Acepta el riesgo de duplicación fiscal para esta nota concreta?"/>
+                    <button special="cancel" string="Cancelar" class="btn-secondary"/>
+                </footer>
+            </form>
         </field>
     </record>
     <record id="jb_review_action" model="ir.actions.act_window">
