@@ -2,7 +2,7 @@
 
 {
     'name': 'FEL Megaprint',
-    'version': '18.0.2.8.7',
+    'version': '18.0.2.8.8',
     'category': 'Custom',
     'license': 'LGPL-3',
     'description': """ Integración con factura electrónica de Megaprint """,
@@ -17,6 +17,7 @@
         'views/credentials_test_result_views.xml',
         'views/account_journal_views.xml',
         'views/operations.xml',
+        'views/retired_credit.xml',
     ],
     'assets': {
         'point_of_sale._assets_pos': [
@@ -29,4 +30,5 @@
     'installable': True
 }
 # vim:expandtab:smartindent:tabstop=4:softtabstop=4:shiftwidth=4:
+
 
