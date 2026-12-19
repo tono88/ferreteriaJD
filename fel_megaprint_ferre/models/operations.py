@@ -12,7 +12,7 @@ from odoo.exceptions import UserError
 from .engine import credit_origin, diagnostic_label
 from .clean import _sanitize_dte_xml
 from .pending_credit import PendingCreditApproval, SPECIAL_GROUP, eligible_pending
-from .engine import transaction_http, Client, Hold, execute, identity, validate, sale_keys, fingerprint, check_environment
+from .engine import transaction_http, Client, Hold, Rejected, execute, identity, validate, sale_keys, fingerprint, check_environment, parse, one
 
 _logger = logging.getLogger(__name__)
 _ANNUL = object()
@@ -34,7 +34,7 @@ class Journal:
         self.pending_approval = None
         self.actor = env.uid
         self.nc_origin = None
-        self.amount = self.basket = self.approval = None
+        self.amount = self.basket = self.approval = self.buyer = None
         self.meta = (company, test, kind, source, reference, journal)
 
     def lookup(self, key):
@@ -59,8 +59,18 @@ class Journal:
         company, test, kind, source, ref, journal = self.meta
         self.amount, self.basket, target, consumer = keys or sale_keys(xml, with_consumer=True)
         self.nc_origin = credit_origin(xml) if self.amount.startswith("NCRE/") else None
+        try:
+            self.buyer = (one(parse(xml), "Receptor").get("IDReceptor") or "").strip().upper() or None
+        except Exception:
+            self.buyer = None
         now = datetime.utcnow()
         pending_review = linked = None
+        # R13.9. Un intento que MegaPrint rechazó, que nunca salió o que Contabilidad liberó no es
+        # un documento posible: no bloquea otras ventas. Y un intento realmente incierto solo
+        # bloquea la misma venta repetida en la misma caja (mismo diario y mismos productos),
+        # no cualquier venta del mismo total en toda la empresa. Las notas de crédito no cambian.
+        narrow, extra = ("", ()) if self.nc_origin else (
+            " AND l.journal_id=%s AND (l.basket=%s OR l.basket IS NULL)", (journal, self.basket))
         with self.registry.cursor() as cr:
             cr.execute("""SELECT l.reference,l.request_key FROM jb_fel_log l
                 WHERE l.company_id=%s AND l.test=%s AND l.kind=%s AND l.request_key<>%s
@@ -68,7 +78,9 @@ class Journal:
                           AND (l.nc_origin IS NULL OR l.nc_origin=%s))
                        OR l.nc_origin=%s)
                   AND NOT EXISTS (SELECT 1 FROM account_move m WHERE m.jb_request=l.request_key)
-                ORDER BY l.id LIMIT 2""", (company, test, kind, key, self.amount, self.nc_origin, self.nc_origin))
+                  AND coalesce(l.outcome,'') NOT IN ('liberado','rechazado','sin_conexion')""" + narrow + """
+                ORDER BY l.id LIMIT 2""",
+                       (company, test, kind, key, self.amount, self.nc_origin, self.nc_origin) + extra)
             matches = cr.fetchall()
             if self.nc_origin:
                 cr.execute("""SELECT 1 FROM jb_fel_review r JOIN jb_fel_log l ON l.request_key=r.previous_key
@@ -122,8 +134,11 @@ class Journal:
     
     def _check_linked(self, cr, key, target, now):
         company, test, kind, source, ref, journal = self.meta
-        # Keep the ordinary matching rule intact.
-        cr.execute("""SELECT l.request_key,l.reference FROM jb_fel_log l
+        # R13.9. "Venta similar" es la misma venta repetida: mismos productos y total, mismo
+        # cliente (NIT/CUI) y misma caja (diario). Antes bastaban los productos, y se bloqueaban
+        # ventas de otros clientes y de otras sucursales. Las notas de crédito no cambian.
+        same, extra, limit = ("", (), 1) if self.nc_origin else (" AND l.journal_id=%s", (journal,), 20)
+        cr.execute("""SELECT l.request_key,l.reference,l.result FROM jb_fel_log l
             JOIN account_move m ON m.jb_request=l.request_key
             WHERE l.company_id=%s AND l.test=%s AND l.kind=%s AND l.request_key<>%s
               AND NOT EXISTS (
@@ -137,10 +152,10 @@ class Journal:
                     AND a.finished IS NOT NULL AND length(a.reply_annul)>0)
               AND (l.nc_origin IS NULL OR l.nc_origin=%s) AND l.basket=%s AND (coalesce(l.finished,l.created)>=%s
                 OR EXISTS (SELECT 1 FROM jb_fel_review r WHERE r.previous_key=l.request_key
-                           AND r.target_key=%s AND r.consumed_at IS NULL))
-            ORDER BY l.id DESC LIMIT 1""",
-                   (company, test, kind, key, self.nc_origin, self.basket, now - timedelta(hours=24), key))
-        previous = cr.fetchone()
+                           AND r.target_key=%s AND r.consumed_at IS NULL))""" + same + """
+            ORDER BY l.id DESC LIMIT %s""",
+                   (company, test, kind, key, self.nc_origin, self.basket, now - timedelta(hours=24), key) + extra + (limit,))
+        previous = next((row for row in cr.fetchall() if self.nc_origin or self._same_buyer(row[2])), None)
         if not previous:
             return
         args = (previous[0], key, target, journal, ref)
@@ -157,34 +172,95 @@ class Journal:
             return
         return previous[1]
 
+    def _same_buyer(self, certified):
+        """False only when both receivers are readable and differ. Otherwise keep the block."""
+        try:
+            other = (one(parse(certified), "Receptor").get("IDReceptor") or "").strip().upper()
+        except Exception:
+            return True
+        return not self.buyer or not other or other == self.buyer
+
+    def _consume(self, cr, key, digest):
+        if self.pending_approval:
+            review_id, prior = self.pending_approval
+            company, test, kind, source, ref, journal = self.meta
+            if not self.env.user.has_group(SPECIAL_GROUP) or not eligible_pending(
+                    cr, company, test, journal, prior, self.nc_origin, self.amount, lock=True):
+                raise Hold("La solicitud anterior cambió. No se emitió la nota.")
+            cr.execute("""UPDATE jb_fel_review SET consumed_at=%s WHERE id=%s AND previous_key=%s
+                AND target_key=%s AND signature=%s AND pending_nc IS TRUE AND approved_by=%s
+                AND consumed_at IS NULL AND approved_at>=%s""",
+                (datetime.utcnow(), review_id, prior, key, digest, self.actor, datetime.utcnow()-timedelta(minutes=5)))
+            if cr.rowcount != 1:
+                raise Hold("Autorización agotada, vencida o documento modificado.")
+        if self.approval:
+            now = datetime.utcnow()
+            cr.execute("""UPDATE jb_fel_review SET consumed_at=%s WHERE id=%s AND target_key=%s
+                AND consumed_at IS NULL AND approved_at>=%s""",
+                       (now, self.approval, key, now - timedelta(minutes=5)))
+            if cr.rowcount != 1:
+                raise Hold("Autorización agotada o vencida.")
+
     def reserve(self, key, digest):
         if self.meta[2] == "Emisión" and not self.basket:
             raise Hold("Falta verificar coincidencias.")
         try:
             with self.registry.cursor() as cr:
-                if self.pending_approval:
-                    review_id, prior = self.pending_approval
-                    company, test, kind, source, ref, journal = self.meta
-                    if not self.env.user.has_group(SPECIAL_GROUP) or not eligible_pending(
-                            cr, company, test, journal, prior, self.nc_origin, self.amount, lock=True):
-                        raise Hold("La solicitud anterior cambió. No se emitió la nota.")
-                    cr.execute("""UPDATE jb_fel_review SET consumed_at=%s WHERE id=%s AND previous_key=%s
-                        AND target_key=%s AND signature=%s AND pending_nc IS TRUE AND approved_by=%s
-                        AND consumed_at IS NULL AND approved_at>=%s""",
-                        (datetime.utcnow(), review_id, prior, key, digest, self.actor, datetime.utcnow()-timedelta(minutes=5)))
-                    if cr.rowcount != 1:
-                        raise Hold("Autorización agotada, vencida o documento modificado.")
-                if self.approval:
-                    now = datetime.utcnow()
-                    cr.execute("""UPDATE jb_fel_review SET consumed_at=%s WHERE id=%s AND target_key=%s
-                        AND consumed_at IS NULL AND approved_at>=%s""",
-                               (now, self.approval, key, now - timedelta(minutes=5)))
-                    if cr.rowcount != 1:
-                        raise Hold("Autorización agotada o vencida.")
+                self._consume(cr, key, digest)
                 cr.execute("""INSERT INTO jb_fel_log
                     (request_key,digest,company_id,test,kind,source,reference,journal_id,amount_key,basket,actor,nc_origin)
                     VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                            (key, digest) + self.meta + (self.amount, self.basket, self.actor, self.nc_origin))
+        except IntegrityError:
+            raise Hold("Ya existe una operación para esta referencia. Conciliar.") from None
+
+    def outcome(self, key, state):
+        """How the last registration ended: rechazado, sin_conexion or NULL (unknown)."""
+        try:
+            with self.registry.cursor() as cr:
+                cr.execute("UPDATE jb_fel_log SET outcome=%s WHERE request_key=%s AND auth IS NULL", (state, key))
+        except Exception:
+            _logger.warning("FEL: resultado del envío no registrado para %s", key)
+
+    def may_resend(self, key, wait):
+        """Simultaneous registrations of one id can each be certified. Only register again
+        once the previous one is over: explicit answer, no connection, or `wait` elapsed."""
+        with self.registry.cursor() as cr:
+            cr.execute("""SELECT outcome, coalesce(sent_at, created) FROM jb_fel_log
+                          WHERE request_key=%s AND auth IS NULL AND result IS NULL""", (key,))
+            row = cr.fetchone()
+        if not row:
+            raise Hold("La solicitud ya no está pendiente. Revise Seguimiento MegaPrint.")
+        if row[0] in ("rechazado", "sin_conexion", "liberado"):
+            return
+        sent = datetime.fromisoformat(row[1]) if isinstance(row[1], str) else row[1]
+        remaining = wait - (datetime.utcnow() - sent).total_seconds() if sent else 0
+        if remaining > 0:
+            raise Hold("MegaPrint aún puede estar procesando el primer envío. Espere %d segundos "
+                       "y valide de nuevo este mismo pedido." % (int(remaining) + 1))
+
+    def release(self, key, note):
+        """MegaPrint holds no document for this request: it stops blocking other sales.
+        The row is kept. If the same order shows up again it is settled like any retry."""
+        with self.registry.cursor() as cr:
+            cr.execute("""UPDATE jb_fel_log SET outcome='liberado', diagnostic=%s, checked=%s
+                WHERE request_key=%s AND auth IS NULL AND result IS NULL""",
+                       (note[:200], datetime.utcnow(), key))
+            if cr.rowcount != 1:
+                raise Hold("La solicitud cambió de estado. Revise Seguimiento MegaPrint.")
+
+    def resend(self, key, digest):
+        """Same request id, new attempt. Commits before the HTTP call, like reserve()."""
+        try:
+            with self.registry.cursor() as cr:
+                self._consume(cr, key, digest)
+                cr.execute("""UPDATE jb_fel_log SET digest=%s, sent_at=%s, outcome=NULL,
+                        amount_key=COALESCE(%s,amount_key), basket=COALESCE(%s,basket),
+                        nc_origin=COALESCE(%s,nc_origin), actor=%s
+                    WHERE request_key=%s AND auth IS NULL AND result IS NULL""",
+                           (digest, datetime.utcnow(), self.amount, self.basket, self.nc_origin, self.actor, key))
+                if cr.rowcount != 1:
+                    raise Hold("La solicitud cambió de estado. Revise Seguimiento MegaPrint.")
         except IntegrityError:
             raise Hold("Ya existe una operación para esta referencia. Conciliar.") from None
 
@@ -330,15 +406,25 @@ class Move(models.Model):
         xml = etree.tostring(tree, encoding="unicode")
         if not annul:
             xml = _sanitize_dte_xml(xml)
+        resend = False
         try:
             previous = log.check_origin(key)
+            # R13.9. Always on in the test environment; in production only with jb.fel.reenvio=1.
+            params = self.env["ir.config_parameter"].sudo()
+            resend = not annul and (test or params.get_param("jb.fel.reenvio") == "1")
+            try:
+                wait = max(30, int(params.get_param("jb.fel.reenvio_espera") or 60))
+            except ValueError:
+                wait = 60
+            # A corrected document (e.g. the NIT MegaPrint rejected) is screened like a new one.
+            changed = bool(resend and previous and not previous[1] and previous[0] != fingerprint(xml))
             if not annul and previous and previous[0] == fingerprint(xml):
                 # R6 did not store screening keys before receiving a certified XML.
                 with self.env.registry.cursor() as cr:
                     cr.execute("""UPDATE jb_fel_log SET amount_key=%s,basket=%s
                         WHERE request_key=%s AND amount_key IS NULL AND digest=%s""",
                                sale_keys(xml)[:2] + (key, previous[0]))
-            if not annul and not previous:
+            if not annul and (not previous or changed):
                 keys = sale_keys(xml, with_consumer=True)
                 amount = keys[0]
                 if amount.startswith("NCRE/"):
@@ -364,7 +450,8 @@ class Move(models.Model):
                         current = client(self.journal_id, test, http=http)
                     return current
 
-                result = execute(log, api, key, xml, annul, query_only=bool(previous), previous=previous)
+                result = execute(log, api, key, xml, annul, query_only=bool(previous), previous=previous,
+                                 resend=resend, wait=wait)
                 if annul:
                     self._jb_annul_evidence(key, result, api)
             if not annul and previous and previous[1]:
@@ -387,6 +474,9 @@ class Move(models.Model):
             if annul:
                 raise UserError("Anulación no confirmada. Verifique el DTE con MegaPrint. No repita la anulación. " + key) from None
             msg = str(exc) if isinstance(exc, Hold) else "Respuesta no confirmada."
+            if resend and isinstance(exc, Rejected):
+                raise UserError("MegaPrint rechazó la factura y no se emitió: %s. Corrija el dato y valide "
+                                "de nuevo este mismo pedido. FEL %s" % (msg, key)) from None
             raise UserError("%s FEL %s. Conserve el pedido original. No cree otra venta ni vuelva a cobrar." %
                             (msg, key)) from None
 
@@ -569,11 +659,20 @@ class Operation(models.Model):
                     ADD COLUMN IF NOT EXISTS reply_annul text, ADD COLUMN IF NOT EXISTS diagnostic text,
                     ADD COLUMN IF NOT EXISTS nc_origin text, ADD COLUMN IF NOT EXISTS first_diagnostic text,
                     ADD COLUMN IF NOT EXISTS actor integer""")
+        # R13.9: when and how the last registration ended, to decide if it may be sent again.
+        cr.execute("""ALTER TABLE jb_fel_log ADD COLUMN IF NOT EXISTS sent_at timestamp,
+                    ADD COLUMN IF NOT EXISTS outcome text""")
+        # El reintento queda activo al instalar o actualizar. Solo se crea si no existe:
+        # un valor puesto a mano (ej. 0 para apagarlo) se respeta en las siguientes actualizaciones.
+        params = self.env["ir.config_parameter"].sudo()
+        if not params.search_count([("key", "=", "jb.fel.reenvio")]):
+            params.set_param("jb.fel.reenvio", "1")
         cr.execute("CREATE INDEX IF NOT EXISTS jb_fel_nc_idx ON jb_fel_log(company_id,test,nc_origin) WHERE nc_origin IS NOT NULL")
         cr.execute("""CREATE OR REPLACE VIEW jb_fel_operation AS
             SELECT l.id,l.created,l.company_id,l.journal_id,l.test,l.kind,l.reference,
                    l.source,l.request_key,l.auth,m.id AS move_id,
-                   CASE WHEN l.auth IS NULL THEN 'Por verificar'
+                   CASE WHEN l.auth IS NULL AND l.outcome='liberado' THEN 'Liberada'
+                        WHEN l.auth IS NULL THEN 'Por verificar'
                         WHEN m.id IS NULL THEN 'Sin vincular' ELSE 'Vinculada' END AS status, l.diagnostic,l.actor,l.finished,l.first_diagnostic
             FROM jb_fel_log l LEFT JOIN account_move m ON
               (l.kind='Emisión' AND m.jb_request=l.request_key) OR
@@ -601,6 +700,49 @@ class Operation(models.Model):
             raise UserError("Consulta sin confirmar. No se reenvió. %s" %
                             (str(exc) if isinstance(exc, Hold) else key)) from None
         return {"type": "ir.actions.client", "tag": "reload"}
+
+    def action_settle(self):
+        """R13.9. Ask MegaPrint what happened with a pending emission and close it either way:
+        adopt the certified document, or release the attempt when no document exists."""
+        self.ensure_one()
+        self.check_access("read")
+        if not self.env.user.has_group("account.group_account_manager"):
+            raise UserError("Solo para responsables de contabilidad.")
+        if self.kind != "Emisión" or self.auth:
+            raise UserError("Solo se resuelven emisiones pendientes.")
+        params = self.env["ir.config_parameter"].sudo()
+        if not (self.test or params.get_param("jb.fel.reenvio") == "1"):
+            raise UserError("Active el parámetro jb.fel.reenvio para usar esta acción.")
+        try:
+            wait = max(30, int(params.get_param("jb.fel.reenvio_espera") or 60))
+        except ValueError:
+            wait = 60
+        key = self.request_key
+        log = Journal(self.env, self.company_id.id, self.test, self.kind,
+                      self.source, self.reference, self.journal_id.id)
+        try:
+            check_environment(self.env.cr.dbname, self.test, params.get_param("jb.fel.live_db"))
+            digest, _ = log.lookup(key)
+            result = client(self.journal_id, self.test).status(key)
+            if result:
+                uid = validate(result, digest)
+                log.finish(key, uid, result)
+                message = ("MegaPrint sí certificó esta solicitud: %s. Quedó autorizada sin vincular. "
+                           "Valide de nuevo el pedido original para vincularla, o anúlela si la venta no se hizo." % uid)
+            else:
+                # Never while a first registration may still be in progress.
+                log.may_resend(key, wait)
+                log.release(key, "Liberada por %s · MegaPrint sin documento" % self.env.user.login)
+                _logger.info("FEL liberada solicitud=%s uid=%s", key, self.env.uid)
+                message = ("MegaPrint no tiene ningún documento para esta solicitud. Se liberó: ya no bloquea "
+                           "otras ventas y el pedido puede validarse de nuevo.")
+        except (Hold, requests.RequestException, ValueError, etree.XMLSyntaxError) as exc:
+            log.diagnostic(key, diagnostic_label(exc))
+            raise UserError("Sin confirmar. No se cambió nada. %s" %
+                            (str(exc) if isinstance(exc, Hold) else key)) from None
+        return {"type": "ir.actions.client", "tag": "display_notification",
+                "params": {"title": "Seguimiento MegaPrint", "message": message, "sticky": True,
+                           "next": {"type": "ir.actions.client", "tag": "soft_reload"}}}
 
 
 class Review(models.Model):

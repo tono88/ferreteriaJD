@@ -51,6 +51,7 @@ class TestR8(unittest.TestCase):
         amount, basket, _ = sale_keys(self.original)
         self.db.execute("INSERT INTO jb_fel_log VALUES(1,1,1,'Emisión','ticket/A','first',?,?,?,NULL,'pos/A',20,'digest','cert','UUID1',NULL,NULL,NULL,NULL)",
                         (amount, basket, (datetime.utcnow()-timedelta(minutes=16)).isoformat(" ")))
+        self.db.execute("ALTER TABLE jb_fel_log ADD COLUMN outcome")  # R13.9
         self.db.commit()
         self.log = Journal(SimpleNamespace(registry=self,uid=42),1,True,"Emisión","pos/B","ticket/B",20)
 

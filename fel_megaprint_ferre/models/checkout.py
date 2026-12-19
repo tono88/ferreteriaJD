@@ -74,6 +74,13 @@ class Order(models.Model):
             config = session.config_id
             measure = measure or config.jb_fel_test
             uid, ref = order.get("uuid"), order.get("name")
+            if uid:
+                # R13.9: Odoo 18 guarda el pedido sin pagar como borrador con nombre "/".
+                # Al reintentar, el POS envía "/" y la referencia real está en pos_reference,
+                # que es la que usa la bitácora. Sin esto el reintento se rechazaba siempre.
+                saved = self.sudo().search([("uuid", "=", uid), ("company_id", "=", session.company_id.id)], limit=1)
+                if saved.pos_reference:
+                    ref = saved.pos_reference
             if not config.jb_fel_enabled and not uid:
                 continue
             if not uid or not ref:

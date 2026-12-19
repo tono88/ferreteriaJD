@@ -21,6 +21,37 @@ class PendingXML(Hold):
     """Only a successful lookup with no available XML may be polled."""
 
 
+class Rejected(Hold):
+    """The certifier answered the registration with an explicit error. No document was issued."""
+
+
+# MegaPrint: "El uuid emisor está asociado a un documento". The request id already
+# has a certified document, so the registration was refused instead of duplicated.
+ALREADY_ISSUED = "901"
+# retornarXML: no document exists for that uuid.
+NOT_FOUND = "016"
+
+
+def never_sent(exc):
+    """True only when no connection was established, so nothing reached the certifier."""
+    if isinstance(exc, requests.exceptions.ConnectTimeout):
+        return True
+    if not isinstance(exc, requests.ConnectionError) or isinstance(exc, requests.Timeout):
+        return False
+    from urllib3.exceptions import NewConnectionError
+    seen = exc
+    for _ in range(6):
+        if isinstance(seen, NewConnectionError):
+            return True
+        inner = getattr(seen, "reason", None)
+        if inner is None and getattr(seen, "args", None) and isinstance(seen.args[0], BaseException):
+            inner = seen.args[0]
+        if inner is None:
+            return False
+        seen = inner
+    return False
+
+
 def check_environment(db, test, live_db):
     if not test and (not db or db.lower().startswith(("qa_jb_", "ferreback")) or live_db != db):
         raise Hold("Conexión real deshabilitada para esta base.")
@@ -198,7 +229,10 @@ def check_reply(root, operation, secrets=()):
         (codes if tag.startswith("cod") else details).append(text[:350])
     if codes or details or (status and (status[0].text or "").strip()!="0"):
         msg=" · ".join((codes[:1]+details[:2])) or "Sin confirmación"
-        error = Hold(operation+" · "+msg)
+        refused = operation == "registrarDocumentoUuid" and codes and ALREADY_ISSUED not in codes
+        error = (Rejected if refused else Hold)(operation+" · "+msg)
+        error.fel_codes = list(codes)
+        error.fel_operation = operation
         phase = {"registrarDocumentoUuid":"Registro", "retornarXML":"Consulta XML",
                  "verificarDocumento":"Verificación", "solicitaFirma":"Firma"}.get(operation, "MegaPrint")
         code = codes[0] if codes and re.fullmatch(r"[0-9]{1,6}", codes[0]) else "sin código"
@@ -332,6 +366,28 @@ class Client:
             raise PendingXML("Sin XML confirmado. Solo se permiten consultas.")
         return checked_xml(xml, uid)
 
+    def status(self, key):
+        """Certified XML for this request id, or None when MegaPrint holds no document for it.
+
+        Observed in the test environment (2026-12-19): an id that never arrived returns
+        no estado_documento; a rejected id returns a uuid that retornarXML answers with
+        016; a certified id returns the fiscal uuid. Anything else stays unconfirmed.
+        """
+        result = self.call("verificarDocumento", "VerificaDocumentoRequest", key)
+        xml = value(result, "xml_dte")
+        uid = value(result, "uuid")
+        if not xml and not uid:
+            return None
+        if not xml:
+            try:
+                xml = self.download(uid)
+            except Hold as exc:
+                if (getattr(exc, "fel_operation", None) == "retornarXML"
+                        and getattr(exc, "fel_codes", None) == [NOT_FOUND]):
+                    return None
+                raise
+        return checked_xml(xml, uid)
+
     def download(self, uid):
         reply = self.call("retornarXML", "RetornaXMLRequest", uuid=uid)
         check_reply(reply,"retornarXML")
@@ -344,13 +400,24 @@ class Client:
 _UNREAD = object()
 
 
-def execute(log, client, key, xml, annul=False, query_only=False, *, previous=_UNREAD):
+def execute(log, client, key, xml, annul=False, query_only=False, *, previous=_UNREAD,
+            resend=False, wait=60):
+    """resend=True: a pending emission is settled with MegaPrint instead of staying blocked.
+
+    MegaPrint refuses a second registration of a request id that already has a document
+    (901), but only once the first one has finished: simultaneous registrations of the same
+    id each produced a document in the test environment. So a pending request is first
+    looked up, and it is registered again only when the previous attempt is known to be
+    over (explicit rejection, connection never opened, or `wait` seconds elapsed).
+    """
     digest = fingerprint(xml, annul)
     if previous is _UNREAD:
         previous = log.lookup(key)
+    send = True
     if previous:
         old_digest, result = previous
-        if digest != old_digest:
+        retry = bool(resend) and not annul and not result
+        if digest != old_digest and not retry:
             raise Hold("Cambió el documento. Conciliar el intento original.")
         if result:
             if not annul:
@@ -358,19 +425,37 @@ def execute(log, client, key, xml, annul=False, query_only=False, *, previous=_U
             return result
         if annul:
             raise Hold("Anulación sin confirmar. Consultar al certificador.")
-        log.claim_query(key)
-        client = client() if callable(client) else client
-        result = client.recover(key)
+        if retry:
+            client = client() if callable(client) else client
+            result = client.status(key)
+            if result:
+                # The certified document belongs to the content of the first attempt.
+                validate(result, old_digest)
+                if digest != old_digest:
+                    raise Hold("Este pedido ya tiene una factura certificada con sus datos originales. "
+                               "Deshaga el cambio en el pedido y valide de nuevo para recuperarla.")
+                send = False
+            else:
+                log.may_resend(key, wait)
+        else:
+            log.claim_query(key)
+            client = client() if callable(client) else client
+            result = client.recover(key)
+            send = False
     else:
         if query_only:
             raise Hold("Sin intento registrado. No se emitió.")
         client = client() if callable(client) else client
+    if send:
         signed = value(client.call("solicitaFirma", "FirmaDocumentoRequest", key,
                                    xml_dte=xml), "xml_dte")
         if not signed or fingerprint(signed, annul) != digest:
             raise Hold("Firma ausente o documento alterado.")
-        # This INSERT commits independently BEFORE the sole irreversible HTTP call.
-        log.reserve(key, digest)
+        # This write commits independently BEFORE the sole irreversible HTTP call.
+        if previous:
+            log.resend(key, digest)
+        else:
+            log.reserve(key, digest)
         if annul:
             reply = client.call("anularDocumentoXML", "AnulaDocumentoXMLRequest", key,
                                 xml_dte=signed)
@@ -383,14 +468,37 @@ def execute(log, client, key, xml, annul=False, query_only=False, *, previous=_U
                     node.clear()
             log.annul_files = (signed, etree.tostring(reply, encoding="unicode"))
         else:
-            reply = client.call("registrarDocumentoUuid", "RegistraDocumentoRequest", key,
-                                xml_dte=signed)
-            check_reply(reply,"registrarDocumentoUuid")
-            if not value(reply, "xml_dte"):
-                logging.getLogger(__name__).info("FEL solicitud=%s registro_sin_xml uuid_presente=%s",
-                                                 key, bool(value(reply, "uuid")))
-            result = checked_xml(value(reply, "xml_dte") or client.recover(key, initial=True),
-                                 value(reply, "uuid"))
+            mark = getattr(log, "outcome", None)
+            try:
+                reply = client.call("registrarDocumentoUuid", "RegistraDocumentoRequest", key,
+                                    xml_dte=signed)
+                check_reply(reply,"registrarDocumentoUuid")
+            except Rejected:
+                if mark:
+                    mark(key, "rechazado")
+                raise
+            except Hold as exc:
+                issued = (getattr(exc, "fel_operation", None) == "registrarDocumentoUuid"
+                          and ALREADY_ISSUED in (getattr(exc, "fel_codes", None) or ()))
+                if not (resend and issued):
+                    raise
+                reply = None
+            except requests.RequestException as exc:
+                if mark and never_sent(exc):
+                    mark(key, "sin_conexion")
+                raise
+            if reply is None:
+                # The id already has a document: adopt it, never issue another one.
+                result = client.status(key)
+                if not result:
+                    raise Hold("MegaPrint indica que esta solicitud ya tiene un documento pero aún no lo entrega. "
+                               "Espere un minuto y valide de nuevo este mismo pedido.")
+            else:
+                if not value(reply, "xml_dte"):
+                    logging.getLogger(__name__).info("FEL solicitud=%s registro_sin_xml uuid_presente=%s",
+                                                     key, bool(value(reply, "uuid")))
+                result = checked_xml(value(reply, "xml_dte") or client.recover(key, initial=True),
+                                     value(reply, "uuid"))
     uid = result if annul else validate(result, digest)
     log.finish(key, uid, result)
     return result

@@ -26,6 +26,9 @@
                 <field name="move_id"/>
                 <button name="action_verify" string="Solo consultar" type="object"
                         invisible="auth or kind != 'Emisión'"/>
+                <button name="action_settle" string="Resolver con MegaPrint" type="object"
+                        invisible="auth or kind != 'Emisión' or status == 'Liberada'"
+                        confirm="Se consultará a MegaPrint por esta solicitud. Si existe el documento se recupera; si no existe, el intento se libera. ¿Continuar?"/>
             </list>
         </field>
     </record>
@@ -38,7 +41,8 @@
                     filter_domain="['|','|','|',('reference','ilike',self),('auth','ilike',self),('request_key','ilike',self),('source','ilike',self)]"/>
                 <field name="move_id"/>
                 <field name="journal_id"/>
-                <filter name="pending" string="Por verificar" domain="[('auth','=',False)]"/>
+                <filter name="pending" string="Por verificar" domain="[('auth','=',False),('status','!=','Liberada')]"/>
+                <filter name="released" string="Liberadas" domain="[('status','=','Liberada')]"/>
                 <filter name="orphan" string="Autorizadas sin vincular" domain="[('auth','!=',False),('move_id','=',False)]"/>
                 <separator/>
                 <filter name="qa" string="Pruebas" domain="[('test','=',True)]"/>
