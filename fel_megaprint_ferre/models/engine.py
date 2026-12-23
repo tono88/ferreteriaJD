@@ -25,6 +25,10 @@ class Rejected(Hold):
     """The certifier answered the registration with an explicit error. No document was issued."""
 
 
+class Confirm(Hold):
+    """Nothing was sent. The cashier may confirm by validating the same order again."""
+
+
 # MegaPrint: "El uuid emisor está asociado a un documento". The request id already
 # has a certified document, so the registration was refused instead of duplicated.
 ALREADY_ISSUED = "901"

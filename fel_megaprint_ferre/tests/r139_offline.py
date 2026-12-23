@@ -28,7 +28,7 @@ if __name__ == "__main__":
 models = Path(__file__).resolve().parents[1] / "models"
 sys.path.insert(0, str(models))
 import engine as e
-from engine import Hold, Rejected, sale_keys, fingerprint, credit_origin, parse, one  # noqa: F401 (Journal los usa)
+from engine import Hold, Rejected, Confirm, sale_keys, fingerprint, credit_origin, parse, one  # noqa: F401 (Journal los usa)
 import logging
 IntegrityError = sqlite3.IntegrityError  # Journal lo referencia; sin dependencia de psycopg2
 _logger = logging.getLogger("r139")
@@ -143,7 +143,9 @@ class Cases(unittest.TestCase):
                 finished, diagnostic, first_diagnostic, actor, nc_origin, sent_at, outcome, reply_annul, signed_annul);
             CREATE TABLE account_move(jb_request, company_id, state, fel_annulled, firma_fel, jb_annul_request);
             CREATE TABLE jb_fel_review(id INTEGER PRIMARY KEY, previous_key, target_key, signature, journal_id, reference,
-                company_id, original, amount_key, created, test, requested_by, approved_at, consumed_at, pending_nc);
+                company_id, original, amount_key, created, test, requested_by, approved_by, approved_at, consumed_at,
+                pending_nc, nc_origin, target_move_id,
+                UNIQUE(previous_key,target_key,signature,journal_id,reference));
         """)
         self.api = MegaPrint()
         self.key = e.identity(1, True, "Emisión", "pos/" + str(uuid.uuid4()))
@@ -324,6 +326,72 @@ class Cases(unittest.TestCase):
         self.run_once(dte())                                          # venta a CF
         self.link()
         self.try_sale(dte(nit="4863461"))                             # luego un cliente con NIT compra lo mismo
+
+    # ---- R13.10: venta similar confirmada por el cajero en el POS -------------
+    def pos_sale(self, xml, mode="cajero", source="pos/B", key="LLAVE-B", uid=7):
+        log = Journal(SimpleNamespace(registry=self, uid=uid), 1, True, "Emisión", source, source.replace("pos/", "ticket/"), 20)
+        log.similar_pos = mode
+        log.check_similar(key, xml, sale_keys(xml, with_consumer=True))
+        return log
+
+    def review(self, column):
+        return self.db.execute("SELECT %s FROM jb_fel_review ORDER BY id DESC LIMIT 1" % column).fetchone()[0]
+
+    def first_sale(self):
+        self.run_once(dte(nit="4863461"))
+        self.link()
+
+    def test_cajero_confirma_validando_de_nuevo(self):
+        self.first_sale()
+        with self.assertRaises(Confirm) as ctx:
+            self.pos_sale(dte(nit="4863461"))
+        self.assertIn("presione Validar de nuevo", str(ctx.exception))
+        self.assertIsNone(self.review("approved_at"))
+        log = self.pos_sale(dte(nit="4863461"))                  # segunda validación del mismo pedido
+        self.assertEqual(log.approval, self.review("id"))
+        self.assertEqual(self.review("approved_by"), 7)           # queda el cajero como responsable
+        log.reserve("LLAVE-B", "digest")                          # y la autorización se consume al emitir
+        self.assertIsNotNone(self.review("consumed_at"))
+
+    def test_otro_pedido_o_contenido_vuelve_a_avisar(self):
+        self.first_sale()
+        self.assertRaises(Confirm, self.pos_sale, dte(nit="4863461"))
+        self.assertRaises(Confirm, self.pos_sale, dte(nit="4863461"), "cajero", "pos/C", "LLAVE-C")   # otro pedido
+        self.pos_sale(dte(nit="4863461"))                         # el primero sí queda confirmado
+
+    def test_aviso_vencido_pide_confirmar_otra_vez(self):
+        self.first_sale()
+        self.assertRaises(Confirm, self.pos_sale, dte(nit="4863461"))
+        old = (datetime.utcnow() - timedelta(minutes=11)).isoformat(" ")
+        self.db.execute("UPDATE jb_fel_review SET created=?", (old,)); self.db.commit()
+        self.assertRaises(Confirm, self.pos_sale, dte(nit="4863461"))
+        self.pos_sale(dte(nit="4863461"))
+
+    def test_modo_contabilidad_no_cambia(self):
+        self.first_sale()
+        for _ in range(2):
+            with self.assertRaises(Hold) as ctx:
+                self.pos_sale(dte(nit="4863461"), None)
+            self.assertNotIsInstance(ctx.exception, Confirm)
+            self.assertIn("revisión contable", str(ctx.exception))
+
+    def test_facturacion_sigue_pidiendo_contabilidad(self):
+        self.first_sale()
+        for _ in range(2):
+            self.assertRaises(Hold, self.try_sale, dte(nit="4863461"), "move/77")
+
+    def test_modo_no_revisar_en_pos(self):
+        self.first_sale()
+        self.pos_sale(dte(nit="4863461"), "no")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM jb_fel_review").fetchone()[0], 0)
+
+    def test_pendiente_incierto_no_se_confirma_con_segundo_clic(self):
+        self.api.mode = "silent"
+        self.assertRaises(e.requests.RequestException, self.run_once, dte(nit="4863461"))
+        for _ in range(2):
+            with self.assertRaises(Hold) as ctx:
+                self.pos_sale(dte(nit="4863461"))
+            self.assertIn("emisión pendiente", str(ctx.exception))
 
     # ---- comportamiento anterior intacto si no se activa ---------------
     def test_sin_activar_conserva_el_bloqueo_anterior(self):

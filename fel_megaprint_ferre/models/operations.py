@@ -12,7 +12,7 @@ from odoo.exceptions import UserError
 from .engine import credit_origin, diagnostic_label
 from .clean import _sanitize_dte_xml
 from .pending_credit import PendingCreditApproval, SPECIAL_GROUP, eligible_pending
-from .engine import transaction_http, Client, Hold, Rejected, execute, identity, validate, sale_keys, fingerprint, check_environment, parse, one
+from .engine import transaction_http, Client, Hold, Rejected, Confirm, execute, identity, validate, sale_keys, fingerprint, check_environment, parse, one
 
 _logger = logging.getLogger(__name__)
 _ANNUL = object()
@@ -35,6 +35,10 @@ class Journal:
         self.actor = env.uid
         self.nc_origin = None
         self.amount = self.basket = self.approval = self.buyer = None
+        # R13.10. Venta similar en el POS: "cajero" = la confirma el cajero validando de nuevo
+        # el mismo pedido; "no" = no se revisa; None = la autoriza Contabilidad (regla anterior).
+        self.similar_pos = None
+        self.ask_again = False
         self.meta = (company, test, kind, source, reference, journal)
 
     def lookup(self, key):
@@ -123,12 +127,16 @@ class Journal:
                 pending_review = None
             if pending_review:
                 pass
-            elif consumer:
+            elif consumer or (self.similar_pos == "no" and not self.nc_origin):
                 return
             else:
                 linked = self._check_linked(cr, key, target, now)
         if pending_review:
             raise PendingCreditApproval(pending_review, prior[0])
+        if linked and self.ask_again:
+            raise Confirm("Este cliente ya tiene una factura igual en esta caja (%s). Si es OTRA compra, "
+                          "presione Validar de nuevo para facturarla. Si es la misma venta, ya está "
+                          "facturada: no la repita." % linked.replace("ticket/", ""))
         if linked:
             raise Hold("Venta similar a %s. Si es otra compra, solicite revisión contable en Coincidencias MegaPrint." % linked)
     
@@ -159,6 +167,14 @@ class Journal:
         if not previous:
             return
         args = (previous[0], key, target, journal, ref)
+        own = self.similar_pos == "cajero" and not self.nc_origin
+        seen = None
+        if own:
+            # ¿Ya se le mostró el aviso a la caja para este mismo pedido, con este mismo contenido?
+            cr.execute("""SELECT id,created FROM jb_fel_review WHERE previous_key=%s AND target_key=%s
+                AND signature=%s AND journal_id=%s AND reference=%s
+                AND consumed_at IS NULL AND pending_nc IS NOT TRUE""", args)
+            seen = cr.fetchone()
         cr.execute("""INSERT INTO jb_fel_review
             (previous_key,target_key,signature,journal_id,reference,company_id,original,amount_key,created,test,requested_by)
             VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
@@ -170,6 +186,18 @@ class Journal:
         if approved:
             self.approval = approved[0]
             return
+        if own:
+            shown = seen and (datetime.fromisoformat(seen[1]) if isinstance(seen[1], str) else seen[1])
+            if shown and now - shown <= timedelta(minutes=10):
+                # Segunda validación del mismo pedido: el cajero confirma que es otra compra.
+                # Queda registrado en Coincidencias MegaPrint con su usuario como responsable.
+                cr.execute("""UPDATE jb_fel_review SET approved_at=%s, approved_by=%s
+                    WHERE id=%s AND consumed_at IS NULL AND pending_nc IS NOT TRUE""", (now, self.actor, seen[0]))
+                self.approval = seen[0]
+                return
+            if seen:
+                cr.execute("UPDATE jb_fel_review SET created=%s WHERE id=%s", (now, seen[0]))
+            self.ask_again = True
         return previous[1]
 
     def _same_buyer(self, certified):
@@ -416,6 +444,11 @@ class Move(models.Model):
                 wait = max(30, int(params.get_param("jb.fel.reenvio_espera") or 60))
             except ValueError:
                 wait = 60
+            if not annul and source.startswith("pos/"):
+                # R13.10. jb.fel.similar_pos: 1 (por defecto) el cajero confirma validando de nuevo;
+                # 0 la autoriza Contabilidad en Coincidencias; no = no se revisa en el POS.
+                mode = (params.get_param("jb.fel.similar_pos") or "1").strip().lower()
+                log.similar_pos = {"1": "cajero", "no": "no"}.get(mode)
             # A corrected document (e.g. the NIT MegaPrint rejected) is screened like a new one.
             changed = bool(resend and previous and not previous[1] and previous[0] != fingerprint(xml))
             if not annul and previous and previous[0] == fingerprint(xml):
@@ -474,6 +507,8 @@ class Move(models.Model):
             if annul:
                 raise UserError("Anulación no confirmada. Verifique el DTE con MegaPrint. No repita la anulación. " + key) from None
             msg = str(exc) if isinstance(exc, Hold) else "Respuesta no confirmada."
+            if isinstance(exc, Confirm):
+                raise UserError(msg) from None
             if resend and isinstance(exc, Rejected):
                 raise UserError("MegaPrint rechazó la factura y no se emitió: %s. Corrija el dato y valide "
                                 "de nuevo este mismo pedido. FEL %s" % (msg, key)) from None
