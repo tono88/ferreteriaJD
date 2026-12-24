@@ -1,0 +1,28 @@
+<odoo>
+    <record id="wizard_form" model="ir.ui.view">
+        <field name="name">bb.history.wizard.form</field>
+        <field name="model">bb.history.wizard</field>
+        <field name="arch" type="xml">
+            <form string="Histórico por centro y almacén">
+                <group>
+                    <field name="company_id" options="{'no_create': True}" domain="[('id','in',allowed_company_ids)]"/>
+                    <field name="date_from"/>
+                    <field name="date_to"/>
+                    <field name="plan_id" options="{'no_create': True}" placeholder="Opcional, para agrupar resultados por centro"/>
+                </group>
+                <p>El Excel incluye resultados contables, compras, recepciones, traslados y ventas. El plan identifica los centros en la distribución analítica de los apuntes publicados.</p>
+                <footer>
+                    <button name="action_export" type="object" string="Descargar Excel" class="btn-primary"/>
+                    <button special="cancel" string="Cerrar"/>
+                </footer>
+            </form>
+        </field>
+    </record>
+    <record id="open_history" model="ir.actions.act_window">
+        <field name="name">Histórico por centro y almacén</field>
+        <field name="res_model">bb.history.wizard</field>
+        <field name="view_mode">form</field>
+        <field name="target">new</field>
+    </record>
+    <menuitem id="menu_history" name="Histórico por centro y almacén" parent="account.menu_finance_reports" action="open_history" sequence="95" groups="account.group_account_readonly,account.group_account_manager"/>
+</odoo>
