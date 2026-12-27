@@ -44,11 +44,13 @@ class ReportPosSalesSummary(models.AbstractModel):
         other = 0.0
         for payment in (order.payment_ids if payments is None else payments):
             amount = payment.amount or 0.0
-            if amount <= 0:
+            # Odoo records change as a negative cash payment. Keep unrelated
+            # negative payments (refunds) out of the sales breakdown as before.
+            if amount < 0 and not payment.is_change:
                 continue
             if self._is_cash_method(payment.payment_method_id):
                 cash += amount
-            else:
+            elif amount > 0:
                 other += amount
         return cash, other
 
